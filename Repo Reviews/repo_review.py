@@ -1,3 +1,4 @@
+import argparse
 import json
 import logging
 import subprocess
@@ -13,7 +14,7 @@ REPO_BRANCHES = {
     "infra": "main",
 }
 REPOS = [(SCAN_BASE / name, branch) for name, branch in REPO_BRANCHES.items()]
-AUDIT_SUBDIR = ".agent-audit"  # watermark + review history, tracked inside each project repo
+REVIEWS_SUBDIR = Path("docs") / "reviews"  # watermark + review history, local-only, never committed
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 
 REVIEW_SCHEMA = {
@@ -87,48 +88,25 @@ def run(cmd: list[str], cwd: Path, check: bool = True, timeout: float | None = N
     return result
 
 
-def read_last_reviewed_sha(repo_dir: Path, base_branch: str) -> str | None:
-    """Read the watermark straight from origin/<base_branch>, without touching the local checkout."""
-    res = run(
-        ["git", "show", f"origin/{base_branch}:{AUDIT_SUBDIR}/state.json"],
-        cwd=repo_dir,
-        check=False,
-    )
-    if res.returncode != 0:
+def read_last_reviewed_sha(repo_dir: Path) -> str | None:
+    """Read the watermark from the local, uncommitted docs/reviews/state.json."""
+    state_path = repo_dir / REVIEWS_SUBDIR / "state.json"
+    if not state_path.exists():
         return None
-    return json.loads(res.stdout).get("last_reviewed_sha")
+    return json.loads(state_path.read_text()).get("last_reviewed_sha")
 
 
-def write_audit_files(worktree: Path, run_stamp: str, head_sha: str, diff_target: str, findings: list, summary: str) -> None:
-    audit_dir = worktree / AUDIT_SUBDIR
-    reviews_dir = audit_dir / "reviews"
+def write_review_files(repo_dir: Path, run_stamp: str, head_sha: str, diff_target: str, findings: list, summary: str) -> None:
+    """Write the review record straight into the real local checkout (not the throwaway
+    worktree), and never git-add/commit it: these are local-only, uncommitted files."""
+    reviews_dir = repo_dir / REVIEWS_SUBDIR
     reviews_dir.mkdir(parents=True, exist_ok=True)
     (reviews_dir / f"{run_stamp}_{head_sha[:8]}.json").write_text(
         json.dumps({"head_sha": head_sha, "diff_target": diff_target, "findings": findings, "summary": summary}, indent=2)
     )
-    (audit_dir / "state.json").write_text(
+    (reviews_dir / "state.json").write_text(
         json.dumps({"last_reviewed_sha": head_sha, "updated_at": datetime.now(timezone.utc).isoformat()}, indent=2)
     )
-
-
-def sync_local_checkout(repo_dir: Path, base_branch: str) -> None:
-    """Fast-forward the user's actual local checkout after an audit push, so the review
-    files show up there too. Skipped (not forced) if they're mid-work: on another branch
-    or with uncommitted changes."""
-    repo_name = repo_dir.name
-    current_branch = run(["git", "branch", "--show-current"], cwd=repo_dir, check=False).stdout.strip()
-    if current_branch != base_branch:
-        log.info("[%s] Local checkout is on '%s', not '%s'; leaving it alone.", repo_name, current_branch or "(detached)", base_branch)
-        return
-    if run(["git", "status", "--porcelain"], cwd=repo_dir, check=False).stdout.strip():
-        log.info("[%s] Local checkout has uncommitted changes; leaving it alone.", repo_name)
-        return
-    run(["git", "fetch", "origin", base_branch], cwd=repo_dir, check=False)
-    res = run(["git", "merge", "--ff-only", f"origin/{base_branch}"], cwd=repo_dir, check=False)
-    if res.returncode == 0:
-        log.info("[%s] Fast-forwarded local checkout to %s.", repo_name, base_branch)
-    else:
-        log.warning("[%s] Could not fast-forward local checkout: %s", repo_name, res.stderr.strip())
 
 
 def fallback_base(repo_dir: Path, head_sha: str, max_commits: int = 15) -> str:
@@ -150,40 +128,42 @@ def detect_test_command(worktree: Path) -> list[str] | None:
     return None
 
 
-def audit_repo(repo_dir: Path, base_branch: str) -> None:
+def audit_repo(repo_dir: Path, base_branch: str, incremental: bool) -> None:
     repo_name = repo_dir.name
 
     if not repo_dir.exists():
         log.warning("[%s] SKIP: %s not found on this machine.", repo_name, repo_dir)
         return
 
-    log.info("[%s] Starting audit.", repo_name)
+    log.info("[%s] Starting audit (%s).", repo_name, "incremental" if incremental else "whole project")
 
     log.info("[%s] Fetching from origin...", repo_name)
     run(["git", "fetch", "origin"], cwd=repo_dir)
     head_sha = run(["git", "rev-parse", f"origin/{base_branch}"], cwd=repo_dir).stdout.strip()
 
-    last_sha = read_last_reviewed_sha(repo_dir, base_branch)
+    last_sha = read_last_reviewed_sha(repo_dir)
     log.info("[%s] HEAD is %s, last reviewed %s.", repo_name, head_sha[:8], last_sha[:8] if last_sha else "never")
 
     if last_sha == head_sha:
         log.info("[%s] Up to date at %s.", repo_name, head_sha[:8])
         return
 
-    # Verify last_sha is still an ancestor (handles force-pushes/rebases cleanly)
-    is_ancestor = False
-    if last_sha:
-        res = run(["git", "merge-base", "--is-ancestor", last_sha, head_sha], cwd=repo_dir, check=False)
-        is_ancestor = res.returncode == 0
+    diff_target = None
+    if incremental:
+        # Verify last_sha is still an ancestor (handles force-pushes/rebases cleanly)
+        is_ancestor = False
+        if last_sha:
+            res = run(["git", "merge-base", "--is-ancestor", last_sha, head_sha], cwd=repo_dir, check=False)
+            is_ancestor = res.returncode == 0
 
-    diff_target = f"{last_sha}..{head_sha}" if is_ancestor else f"{fallback_base(repo_dir, head_sha)}..{head_sha}"
-    commits = run(["git", "log", diff_target, "--oneline"], cwd=repo_dir).stdout.strip()
-    if not commits:
-        log.info("[%s] No commits in range %s.", repo_name, diff_target)
-        return
-
-    num_commits = len(commits.splitlines())
-    log.info("[%s] Reviewing %d commit(s) in range %s.", repo_name, num_commits, diff_target)
+        diff_target = f"{last_sha}..{head_sha}" if is_ancestor else f"{fallback_base(repo_dir, head_sha)}..{head_sha}"
+        commits = run(["git", "log", diff_target, "--oneline"], cwd=repo_dir).stdout.strip()
+        if not commits:
+            log.info("[%s] No commits in range %s.", repo_name, diff_target)
+            return
+        log.info("[%s] Reviewing %d commit(s) in range %s.", repo_name, len(commits.splitlines()), diff_target)
+    else:
+        log.info("[%s] Reviewing whole project at %s.", repo_name, head_sha[:8])
 
     now_utc = datetime.now(timezone.utc)
     run_stamp = now_utc.strftime("%Y%m%d_%H%M%S")
@@ -199,12 +179,18 @@ def audit_repo(repo_dir: Path, base_branch: str) -> None:
         run(["git", "worktree", "add", "-b", fix_branch, str(worktree), head_sha], cwd=repo_dir)
 
         try:
-            # 1. Critic Agent (Codex) reviews exact commit range
+            # 1. Critic Agent (Codex): whole project by default, or just the commit range with --incremental
             log.info("[%s] Running Codex critic (this can take a few minutes)...", repo_name)
-            critic_prompt = (
-                f"Review the changes in `git diff {diff_target}` (commit log: `git log -p {diff_target}`). "
-                "Identify real bugs, security flaws, race conditions, or edge cases. Ignore style nitpicks."
-            )
+            if incremental:
+                critic_prompt = (
+                    f"Review the changes in `git diff {diff_target}` (commit log: `git log -p {diff_target}`). "
+                    "Identify real bugs, security flaws, race conditions, or edge cases. Ignore style nitpicks."
+                )
+            else:
+                critic_prompt = (
+                    "Review the entire codebase in this repository as it stands at the current commit. "
+                    "Identify real bugs, security flaws, race conditions, or edge cases. Ignore style nitpicks."
+                )
             run(
                 [
                     "codex", "exec",
@@ -218,12 +204,13 @@ def audit_repo(repo_dir: Path, base_branch: str) -> None:
             )
 
             findings = json.loads(review_path.read_text()).get("findings", [])
-            summary = "No issues found."
+            analysis = "No issues found."
             code_changed = False
             log.info("[%s] Critic finished: %d finding(s).", repo_name, len(findings))
 
             if findings:
-                # 2. Triage & Fix Agent (Claude)
+                # 2. Triage & Fix Agent (Claude): verifies findings, fixes real bugs, and
+                # writes its own analysis of the critic's review to a dedicated file.
                 log.info("[%s] Running Claude triage/fix agent (this can take a while)...", repo_name)
                 triage_prompt = (
                     f"Analyze these code review findings:\n{json.dumps(findings, indent=2)}\n\n"
@@ -249,35 +236,32 @@ def audit_repo(repo_dir: Path, base_branch: str) -> None:
                 )
                 try:
                     claude_json = json.loads(claude_res.stdout)
-                    summary = claude_json.get("result") or "Automated audit fixes (no summary returned)."
+                    analysis = claude_json.get("result") or "Automated audit analysis (no summary returned)."
                     if claude_json.get("is_error"):
                         log.warning(
                             "[%s] Claude triage ended early (%s).",
                             repo_name, claude_json.get("subtype", "error"),
                         )
-                        summary += f"\n\n_Note: triage agent stopped early ({claude_json.get('subtype', 'error')}); review this diff carefully._"
+                        analysis += f"\n\n_Note: triage agent stopped early ({claude_json.get('subtype', 'error')}); review this diff carefully._"
                 except (json.JSONDecodeError, ValueError):
                     log.warning("[%s] Could not parse Claude triage output; exit code %s.", repo_name, claude_res.returncode)
-                    summary = "Automated audit fixes (triage agent output could not be parsed)."
+                    analysis = "Automated audit analysis (triage agent output could not be parsed)."
                 code_changed = bool(run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip())
                 log.info("[%s] Triage finished. Code changed: %s.", repo_name, code_changed)
 
-            # 3. Record this run in the repo's own audit history, and advance the watermark
-            # immediately (independent of whether any resulting fix MR gets merged).
-            log.info("[%s] Recording audit history and advancing watermark...", repo_name)
-            write_audit_files(worktree, run_stamp, head_sha, diff_target, findings, summary)
-            run(["git", "add", AUDIT_SUBDIR], cwd=worktree)
-            run(["git", "commit", "-m", f"chore(audit): record review of {head_sha[:8]}"], cwd=worktree)
-            push_res = run(["git", "push", "origin", f"HEAD:{base_branch}"], cwd=worktree, check=False)
-            if push_res.returncode == 0:
-                log.info("[%s] Completed audit up to %s.", repo_name, head_sha[:8])
-                sync_local_checkout(repo_dir, base_branch)
-            else:
-                # Common cause: base_branch is protected against direct pushes.
-                log.warning(
-                    "[%s] Could not push audit history to %s: %s",
-                    repo_name, base_branch, push_res.stderr.strip(),
+                analysis_path = repo_dir / REVIEWS_SUBDIR / f"claude_review_analysis_{run_stamp}.md"
+                analysis_path.parent.mkdir(parents=True, exist_ok=True)
+                analysis_path.write_text(
+                    f"# Claude review analysis — {repo_name} ({now_utc.strftime('%Y-%m-%d')})\n\n"
+                    f"Reviewed commit: `{head_sha}`\n\n{analysis}\n"
                 )
+                log.info("[%s] Wrote %s.", repo_name, analysis_path)
+
+            # 3. Record this run locally. Never git-add/commit/push these review files;
+            # they're uncommitted local history only, so the runner never re-audits itself.
+            log.info("[%s] Recording review locally...", repo_name)
+            write_review_files(repo_dir, run_stamp, head_sha, diff_target or f"whole-project@{head_sha}", findings, analysis)
+            log.info("[%s] Completed audit up to %s.", repo_name, head_sha[:8])
 
             # 4. Deterministic gate & MR for the actual code fix, if any
             if code_changed:
@@ -298,7 +282,7 @@ def audit_repo(repo_dir: Path, base_branch: str) -> None:
                         "--source-branch", fix_branch,
                         "--target-branch", base_branch,
                         "--title", f"Agentic Audit Fixes ({now_utc.strftime('%Y-%m-%d')})",
-                        "--description", summary,
+                        "--description", analysis,
                         "--remove-source-branch",
                     ],
                     cwd=worktree,
@@ -310,12 +294,26 @@ def audit_repo(repo_dir: Path, base_branch: str) -> None:
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo_dir)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Nightly agentic code review for configured repos.")
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Review only commits since the last reviewed sha, instead of the whole project (the default).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     log_file = setup_logging()
-    log.info("Starting repo review run. Logging to %s", log_file)
+    log.info(
+        "Starting repo review run (%s). Logging to %s",
+        "incremental" if args.incremental else "whole project", log_file,
+    )
     for repo_dir, base_branch in REPOS:
         try:
-            audit_repo(repo_dir, base_branch)
+            audit_repo(repo_dir, base_branch, args.incremental)
         except Exception:
             # Isolate failures so one broken repo doesn't block the remaining repos
             log.exception("[%s] Audit failed.", repo_dir.name)
