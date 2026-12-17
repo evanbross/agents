@@ -24,7 +24,7 @@ from repo_reviews.checks import (
     failed_prerequisites,
     run_checks,
 )
-from repo_reviews.config import ProjectConfig, load_project_config
+from repo_reviews.config import ConfigError, ProjectConfig, load_project_config
 from repo_reviews.models import CheckResult, Finding, TriageReport
 from repo_reviews.shell import run
 
@@ -161,9 +161,17 @@ def _fallback_base(repo_dir: Path, head_sha: str) -> str:
     return commits[-1] if len(commits) == FALLBACK_COMMITS + 1 else EMPTY_TREE_SHA
 
 
+# ai: claude-sonnet-5-5 | 2026-12-17
 def default_branch(repo_dir: Path) -> str:
-    ref = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir).stdout.strip()
-    return ref.removeprefix("origin/")
+    """The remote's default branch. origin/HEAD is only set by a fresh `git clone`; a repo whose
+    remote was added later (JobHuntAssistant's) has none, so fall back to the usual names."""
+    symbolic = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir, check=False)
+    if symbolic.returncode == 0 and symbolic.stdout.strip():
+        return symbolic.stdout.strip().removeprefix("origin/")
+    for name in ("main", "master"):
+        if run(["git", "rev-parse", "--verify", "--quiet", f"origin/{name}"], cwd=repo_dir, check=False).returncode == 0:
+            return name
+    raise ConfigError(f"Cannot tell {repo_dir.name}'s default branch: set base_branch in its .repo-review.toml")
 
 
 def _read_watermark(state_path: Path) -> str | None:
