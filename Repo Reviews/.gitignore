@@ -5,3 +5,6 @@ __pycache__/
 logs/
 runs/
 state/
+reviews.db
+ui/node_modules/
+ui/dist/

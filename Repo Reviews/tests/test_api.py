@@ -1,0 +1,96 @@
+# =============================================================================
+# Copyright (c) 2026 ZombieTech LLC. All rights reserved.
+#
+# SPDX-License-Identifier: PolyForm-Strict-1.0.0
+# See LICENSE in the project root for the full terms.
+#
+# Licensing inquiries: license@zombietech.biz
+# =============================================================================
+import json
+from pathlib import Path
+
+import pytest
+from flask.testing import FlaskClient
+
+from repo_reviews.api import create_app
+from repo_reviews.origin import is_trusted_api_write_origin
+
+RUN_ID = "20261217_010000"
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> FlaskClient:
+    finding = {"severity": "high", "file": "m.py", "line": 2, "issue": "Division by zero", "rationale": "r"}
+    record = {
+        "head_sha": "abc12345", "checks_skipped_reason": "", "agent_error": "", "findings": [finding],
+        "checks": [{"name": "pytest", "exit_code": 1, "duration_seconds": 2.0, "output_file": "pytest.txt"}],
+        "triage": {"triaged": [{"finding": finding, "verdict": "confirmed", "evidence": "e", "suggested_fix": "f"}]},
+    }
+    repo_dir = tmp_path / "runs" / RUN_ID / "demo"
+    (repo_dir / "checks").mkdir(parents=True)
+    (repo_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+    (repo_dir / "SUMMARY.md").write_text("# demo", encoding="utf-8")
+    (repo_dir / "checks" / "pytest.txt").write_text("FAILED test_x", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+    return create_app(tmp_path / "runs", tmp_path / "reviews.db").test_client()
+
+
+def test_runs_and_run_detail(client: FlaskClient) -> None:
+    [run] = client.get("/api/runs").get_json()
+    assert run == {"id": RUN_ID, "repoCount": 1, "failedCheckCount": 1}
+    detail = client.get(f"/api/runs/{RUN_ID}").get_json()
+    assert detail["repos"][0]["checks"][0]["name"] == "pytest"
+    assert client.get("/api/runs/nope").status_code == 404
+
+
+def test_issue_status_update_roundtrip(client: FlaskClient) -> None:
+    [issue] = client.get("/api/issues").get_json()
+    response = client.patch(f"/api/issues/{issue['id']}", json={"status": "in_progress"})
+    assert response.status_code == 200
+    assert client.get("/api/issues?status=in_progress").get_json()[0]["id"] == issue["id"]
+    assert client.get("/api/issues?status=open").get_json() == []
+
+
+def test_bad_status_and_unknown_issue(client: FlaskClient) -> None:
+    client.get("/api/issues")
+    assert client.patch("/api/issues/1", json={"status": "bogus"}).status_code == 400
+    assert client.patch("/api/issues/999", json={"status": "fixed"}).status_code == 404
+    assert client.get("/api/issues?status=bogus").status_code == 400
+
+
+def test_cross_origin_write_is_rejected(client: FlaskClient) -> None:
+    client.get("/api/issues")
+    response = client.patch("/api/issues/1", json={"status": "fixed"}, headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403
+    allowed = client.patch("/api/issues/1", json={"status": "fixed"}, headers={"Origin": "http://localhost:5173"})
+    assert allowed.status_code == 200
+
+
+def test_check_output_served_and_confined(client: FlaskClient, tmp_path: Path) -> None:
+    client.get("/api/runs")
+    assert client.get("/api/checks/1/output").get_data(as_text=True) == "FAILED test_x"
+    assert client.get("/api/checks/999/output").status_code == 404
+
+
+def test_origin_helper() -> None:
+    assert is_trusted_api_write_origin(None, "http://a", [])
+    assert is_trusted_api_write_origin("http://a/path", "http://a", [])
+    assert not is_trusted_api_write_origin("http://b", "http://a", ["http://c"])
+
+
+def test_output_file_escaping_the_runs_dir_is_refused(tmp_path: Path) -> None:
+    finding = {"severity": "low", "file": "m.py", "line": 1, "issue": "x", "rationale": "r"}
+    record = {
+        "head_sha": "abc12345", "checks_skipped_reason": "", "agent_error": "", "findings": [finding],
+        "checks": [{"name": "evil", "exit_code": 1, "duration_seconds": 1.0, "output_file": "../../../../secret.txt"}],
+        "triage": None,
+    }
+    repo_dir = tmp_path / "runs" / RUN_ID / "demo"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+    test_client = create_app(tmp_path / "runs", tmp_path / "reviews.db").test_client()
+    test_client.get("/api/runs")
+    response = test_client.get("/api/checks/1/output")
+    assert response.status_code == 404
+    assert "nope" not in response.get_data(as_text=True)

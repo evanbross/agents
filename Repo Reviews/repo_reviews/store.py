@@ -1,0 +1,199 @@
+# =============================================================================
+# Copyright (c) 2026 ZombieTech LLC. All rights reserved.
+#
+# SPDX-License-Identifier: PolyForm-Strict-1.0.0
+# See LICENSE in the project root for the full terms.
+#
+# Licensing inquiries: license@zombietech.biz
+# =============================================================================
+"""SQLite index of review runs and issues, the GUI's single query surface.
+
+The per-run files under runs/ stay the raw record; this database is rebuilt from them
+by ingest.py, except for the one thing only it owns: each issue's status.
+
+Column prefixes: runs run_, repo_runs rrn_, checks chk_, issues iss_.
+Repository methods never commit; the caller owns the transaction.
+"""
+
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS repo_runs (
+    rrn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rrn_run_id TEXT NOT NULL REFERENCES runs (run_id),
+    rrn_repo TEXT NOT NULL,
+    rrn_head_sha TEXT NOT NULL,
+    rrn_skipped_reason TEXT NOT NULL,
+    rrn_agent_error TEXT NOT NULL,
+    rrn_summary_md TEXT NOT NULL,
+    UNIQUE (rrn_run_id, rrn_repo)
+);
+CREATE TABLE IF NOT EXISTS checks (
+    chk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chk_rrn_id INTEGER NOT NULL REFERENCES repo_runs (rrn_id),
+    chk_name TEXT NOT NULL,
+    chk_exit_code INTEGER,
+    chk_duration_seconds REAL NOT NULL,
+    chk_output_file TEXT NOT NULL,
+    chk_note TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issues (
+    iss_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    iss_repo TEXT NOT NULL,
+    iss_fingerprint TEXT NOT NULL,
+    iss_severity TEXT NOT NULL,
+    iss_file TEXT NOT NULL,
+    iss_line INTEGER NOT NULL,
+    iss_text TEXT NOT NULL,
+    iss_rationale TEXT NOT NULL,
+    iss_verdict TEXT,
+    iss_evidence TEXT NOT NULL,
+    iss_suggested_fix TEXT NOT NULL,
+    iss_status TEXT NOT NULL,
+    iss_first_run_id TEXT NOT NULL REFERENCES runs (run_id),
+    iss_last_run_id TEXT NOT NULL REFERENCES runs (run_id),
+    UNIQUE (iss_repo, iss_fingerprint)
+);
+"""
+
+
+class IssueStatus(StrEnum):
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    FIXED = "fixed"
+    DISMISSED = "dismissed"
+
+
+@dataclass(frozen=True)
+class IssueUpsert:
+    """One finding as seen in one run, ready to merge into the issues table."""
+
+    repo: str
+    fingerprint: str
+    severity: str
+    file: str
+    line: int
+    text: str
+    rationale: str
+    verdict: str | None
+    evidence: str
+    suggested_fix: str
+    run_id: str
+
+
+@dataclass(frozen=True)
+class CheckRow:
+    name: str
+    exit_code: int | None
+    duration_seconds: float
+    output_file: str
+    note: str
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+class ReviewStore:
+    """All SQL for the review index. The connection is injected so tests can use :memory:."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def has_repo_run(self, run_id: str, repo: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM repo_runs WHERE rrn_run_id = ? AND rrn_repo = ?", (run_id, repo)
+        ).fetchone()
+        return row is not None
+
+    def add_repo_run(
+        self, run_id: str, repo: str, head_sha: str, skipped_reason: str, agent_error: str,
+        summary_md: str, checks: list[CheckRow],
+    ) -> int:
+        self._conn.execute("INSERT OR IGNORE INTO runs (run_id) VALUES (?)", (run_id,))
+        cursor = self._conn.execute(
+            "INSERT INTO repo_runs (rrn_run_id, rrn_repo, rrn_head_sha, rrn_skipped_reason,"
+            " rrn_agent_error, rrn_summary_md) VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, repo, head_sha, skipped_reason, agent_error, summary_md),
+        )
+        repo_run_id = cursor.lastrowid
+        assert repo_run_id is not None  # an INSERT always yields a rowid
+        self._conn.executemany(
+            "INSERT INTO checks (chk_rrn_id, chk_name, chk_exit_code, chk_duration_seconds,"
+            " chk_output_file, chk_note) VALUES (?, ?, ?, ?, ?, ?)",
+            [(repo_run_id, c.name, c.exit_code, c.duration_seconds, c.output_file, c.note) for c in checks],
+        )
+        return repo_run_id
+
+    def upsert_issue(self, issue: IssueUpsert) -> None:
+        """Insert a new issue, or refresh an existing one. A `fixed` issue that shows up again
+        is a regression and reopens; a `dismissed` or `in_progress` one keeps the user's status."""
+        initial_status = IssueStatus.DISMISSED if issue.verdict == "false_positive" else IssueStatus.OPEN
+        self._conn.execute(
+            """
+            INSERT INTO issues (iss_repo, iss_fingerprint, iss_severity, iss_file, iss_line, iss_text,
+                iss_rationale, iss_verdict, iss_evidence, iss_suggested_fix, iss_status,
+                iss_first_run_id, iss_last_run_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (iss_repo, iss_fingerprint) DO UPDATE SET
+                iss_severity = excluded.iss_severity,
+                iss_line = excluded.iss_line,
+                iss_rationale = excluded.iss_rationale,
+                iss_verdict = excluded.iss_verdict,
+                iss_evidence = excluded.iss_evidence,
+                iss_suggested_fix = excluded.iss_suggested_fix,
+                iss_last_run_id = excluded.iss_last_run_id,
+                iss_status = CASE WHEN iss_status = 'fixed' THEN 'open' ELSE iss_status END
+            """,
+            (issue.repo, issue.fingerprint, issue.severity, issue.file, issue.line, issue.text,
+             issue.rationale, issue.verdict, issue.evidence, issue.suggested_fix, initial_status.value,
+             issue.run_id, issue.run_id),
+        )
+
+    def set_issue_status(self, issue_id: int, status: IssueStatus) -> bool:
+        cursor = self._conn.execute("UPDATE issues SET iss_status = ? WHERE iss_id = ?", (status.value, issue_id))
+        return cursor.rowcount == 1
+
+    def list_runs(self) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT r.run_id,
+                   COUNT(DISTINCT rr.rrn_id) AS run_repo_count,
+                   COALESCE(SUM(c.chk_id IS NOT NULL AND c.chk_exit_code IS NOT 0), 0) AS run_failed_check_count
+            FROM runs r
+            LEFT JOIN repo_runs rr ON rr.rrn_run_id = r.run_id
+            LEFT JOIN checks c ON c.chk_rrn_id = rr.rrn_id
+            GROUP BY r.run_id ORDER BY r.run_id DESC
+            """
+        ).fetchall()
+
+    def list_repo_runs(self, run_id: str) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM repo_runs WHERE rrn_run_id = ? ORDER BY rrn_repo", (run_id,)
+        ).fetchall()
+
+    def list_checks(self, repo_run_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute("SELECT * FROM checks WHERE chk_rrn_id = ? ORDER BY chk_id", (repo_run_id,)).fetchall()
+
+    def get_check(self, check_id: int) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT c.*, rr.rrn_run_id, rr.rrn_repo FROM checks c JOIN repo_runs rr ON rr.rrn_id = c.chk_rrn_id"
+            " WHERE c.chk_id = ?", (check_id,),
+        ).fetchone()
+
+    def list_issues(self, repo: str | None, status: IssueStatus | None) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM issues WHERE (? IS NULL OR iss_repo = ?) AND (? IS NULL OR iss_status = ?)"
+            " ORDER BY CASE iss_severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, iss_id",
+            (repo, repo, status.value if status else None, status.value if status else None),
+        ).fetchall()

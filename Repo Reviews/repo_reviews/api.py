@@ -1,0 +1,145 @@
+# =============================================================================
+# Copyright (c) 2026 ZombieTech LLC. All rights reserved.
+#
+# SPDX-License-Identifier: PolyForm-Strict-1.0.0
+# See LICENSE in the project root for the full terms.
+#
+# Licensing inquiries: license@zombietech.biz
+# =============================================================================
+"""Flask API behind the review GUI. Built by a factory so tests never touch real files."""
+
+import logging
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from flask import Blueprint, Flask, Response, current_app, jsonify, request
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from repo_reviews.ingest import ingest_new_runs
+from repo_reviews.origin import is_trusted_api_write_origin
+from repo_reviews.store import IssueStatus, ReviewStore, connect
+
+log = logging.getLogger("repo_review")
+
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+DEV_UI_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]  # Vite dev server
+
+review_bp = Blueprint("review", __name__)
+
+
+class StatusBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: IssueStatus
+
+
+# ai: claude-sonnet-5-5 | 2026-12-17
+def create_app(runs_dir: Path, db_path: Path) -> Flask:
+    app = Flask(__name__)
+    app.config["RUNS_DIR"] = runs_dir
+    app.config["DB_PATH"] = db_path
+
+    @app.before_request
+    def reject_cross_origin_writes() -> tuple[Response, int] | None:
+        if not request.path.startswith("/api/") or request.method not in UNSAFE_METHODS:
+            return None
+        source = request.headers.get("Origin") or request.headers.get("Referer")
+        if not is_trusted_api_write_origin(source, f"{request.scheme}://{request.host}", DEV_UI_ORIGINS):
+            return jsonify({"error": "Cross-origin request rejected"}), 403
+        return None
+
+    app.register_blueprint(review_bp, url_prefix="/api")
+    return app
+
+
+@contextmanager
+def _store(refresh: bool = False) -> Iterator[ReviewStore]:
+    conn: sqlite3.Connection = connect(current_app.config["DB_PATH"])
+    try:
+        if refresh:
+            ingest_new_runs(current_app.config["RUNS_DIR"], conn)
+        yield ReviewStore(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@review_bp.get("/runs")
+def list_runs() -> Response:
+    with _store(refresh=True) as store:
+        return jsonify([
+            {"id": row["run_id"], "repoCount": row["run_repo_count"], "failedCheckCount": row["run_failed_check_count"]}
+            for row in store.list_runs()
+        ])
+
+
+@review_bp.get("/runs/<run_id>")
+def get_run(run_id: str) -> tuple[Response, int] | Response:
+    with _store(refresh=True) as store:
+        repo_runs = store.list_repo_runs(run_id)
+        if not repo_runs:
+            return jsonify({"error": "Run not found"}), 404
+        return jsonify({
+            "id": run_id,
+            "repos": [
+                {
+                    "repo": row["rrn_repo"], "headSha": row["rrn_head_sha"],
+                    "skippedReason": row["rrn_skipped_reason"], "agentError": row["rrn_agent_error"],
+                    "summaryMd": row["rrn_summary_md"],
+                    "checks": [
+                        {"id": chk["chk_id"], "name": chk["chk_name"], "exitCode": chk["chk_exit_code"],
+                         "durationSeconds": chk["chk_duration_seconds"], "note": chk["chk_note"]}
+                        for chk in store.list_checks(row["rrn_id"])
+                    ],
+                }
+                for row in repo_runs
+            ],
+        })
+
+
+@review_bp.get("/issues")
+def list_issues() -> tuple[Response, int] | Response:
+    raw_status = request.args.get("status")
+    try:
+        status = IssueStatus(raw_status) if raw_status else None
+    except ValueError:
+        return jsonify({"error": "Unknown status"}), 400
+    with _store(refresh=True) as store:
+        return jsonify([
+            {
+                "id": row["iss_id"], "repo": row["iss_repo"], "severity": row["iss_severity"],
+                "file": row["iss_file"], "line": row["iss_line"], "text": row["iss_text"],
+                "rationale": row["iss_rationale"], "verdict": row["iss_verdict"],
+                "evidence": row["iss_evidence"], "suggestedFix": row["iss_suggested_fix"],
+                "status": row["iss_status"], "firstRunId": row["iss_first_run_id"],
+                "lastRunId": row["iss_last_run_id"],
+            }
+            for row in store.list_issues(request.args.get("repo"), status)
+        ])
+
+
+@review_bp.patch("/issues/<int:issue_id>")
+def update_issue(issue_id: int) -> tuple[Response, int] | Response:
+    try:
+        body = StatusBody.model_validate(request.get_json(silent=True) or {})
+    except ValidationError:
+        return jsonify({"error": "Body must be {\"status\": open|in_progress|fixed|dismissed}"}), 400
+    with _store() as store:
+        if not store.set_issue_status(issue_id, body.status):
+            return jsonify({"error": "Issue not found"}), 404
+    return jsonify({"id": issue_id, "status": body.status.value})
+
+
+@review_bp.get("/checks/<int:check_id>/output")
+def get_check_output(check_id: int) -> tuple[Response, int] | Response:
+    with _store() as store:
+        check = store.get_check(check_id)
+    if check is None:
+        return jsonify({"error": "Check not found"}), 404
+    runs_dir: Path = current_app.config["RUNS_DIR"].resolve()
+    path = (runs_dir / check["rrn_run_id"] / check["rrn_repo"] / "checks" / check["chk_output_file"]).resolve()
+    if not path.is_relative_to(runs_dir) or not path.is_file():
+        return jsonify({"error": "Output file not available"}), 404
+    return Response(path.read_text(encoding="utf-8", errors="replace"), mimetype="text/plain")
