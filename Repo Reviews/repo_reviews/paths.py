@@ -37,6 +37,14 @@ class AppPaths:
         return self.home / "logs"
 
     @property
+    def work_dir(self) -> Path:
+        return self.home / "work"  # one git worktree per resolution
+
+    @property
+    def resolutions_dir(self) -> Path:
+        return self.home / "resolutions"  # task prompt, transcript and check output per resolution
+
+    @property
     def db_path(self) -> Path:
         return self.home / "reviews.db"
 

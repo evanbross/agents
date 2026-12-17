@@ -11,3 +11,5 @@ ui/dist/
 build/
 dist/
 *.spec
+work/
+resolutions/

@@ -17,6 +17,17 @@ log = logging.getLogger("repo_review")
 
 
 # ai: claude-sonnet-5-5 | 2026-12-17
+def resolve_executable(cmd: list[str]) -> list[str]:
+    """Replace cmd[0] with its full path. Windows: CreateProcess won't resolve .cmd/.bat
+    shims (npm-installed CLIs such as codex) by bare name."""
+    executable = shutil.which(cmd[0])
+    if executable is None:
+        log.error("Executable not found: '%s' is not installed or not on PATH.", cmd[0])
+        raise FileNotFoundError(f"'{cmd[0]}' is not installed or not on PATH")
+    return [executable, *cmd[1:]]
+
+
+# ai: claude-sonnet-5-5 | 2026-12-17
 def run(
     cmd: list[str],
     cwd: Path,
@@ -24,11 +35,7 @@ def run(
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run *cmd* without ever waiting on stdin, logging the command and its output."""
-    executable = shutil.which(cmd[0])  # Windows: CreateProcess won't resolve .cmd/.bat shims by bare name
-    if executable is None:
-        log.error("Executable not found: '%s' is not installed or not on PATH.", cmd[0])
-        raise FileNotFoundError(f"'{cmd[0]}' is not installed or not on PATH")
-    cmd = [executable, *cmd[1:]]
+    cmd = resolve_executable(cmd)
     log.debug("$ %s  (cwd=%s)", " ".join(cmd), cwd)
     try:
         result = subprocess.run(

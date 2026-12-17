@@ -39,7 +39,7 @@ def review_repo(repo_dir: Path, run_dir: Path, state_dir: Path, incremental: boo
 
     config = load_project_config(repo_dir)
     run(["git", "fetch", "origin"], cwd=repo_dir)
-    base_branch = config.base_branch or _default_branch(repo_dir)
+    base_branch = config.base_branch or default_branch(repo_dir)
     head_sha = run(["git", "rev-parse", f"origin/{base_branch}"], cwd=repo_dir).stdout.strip()
 
     state_path = state_dir / f"{name}.json"
@@ -156,7 +156,7 @@ def _fallback_base(repo_dir: Path, head_sha: str) -> str:
     return commits[-1] if len(commits) == FALLBACK_COMMITS + 1 else EMPTY_TREE_SHA
 
 
-def _default_branch(repo_dir: Path) -> str:
+def default_branch(repo_dir: Path) -> str:
     ref = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=repo_dir).stdout.strip()
     return ref.removeprefix("origin/")
 

@@ -55,6 +55,11 @@ def load_repos_file(repos_file: Path) -> ReposFile:
     return _load_toml_model(repos_file, ReposFile)
 
 
+def resolve_scan_base(repos_file: ReposFile, home: Path) -> Path:
+    """The folder holding the repos: repos.toml's scan_base, else two levels above the tool's home."""
+    return Path(repos_file.scan_base) if repos_file.scan_base else home.parents[1]
+
+
 def load_project_config(repo_dir: Path) -> ProjectConfig:
     config_path = repo_dir / PROJECT_CONFIG_NAME
     if not config_path.exists():

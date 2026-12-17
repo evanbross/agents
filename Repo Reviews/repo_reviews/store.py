@@ -11,7 +11,7 @@
 The per-run files under runs/ stay the raw record; this database is rebuilt from them
 by ingest.py, except for the one thing only it owns: each issue's status.
 
-Column prefixes: runs run_, repo_runs rrn_, checks chk_, issues iss_.
+Column prefixes: runs run_, repo_runs rrn_, checks chk_, issues iss_, resolutions rsl_.
 Repository methods never commit; the caller owns the transaction.
 """
 
@@ -60,6 +60,25 @@ CREATE TABLE IF NOT EXISTS issues (
     iss_last_run_id TEXT NOT NULL REFERENCES runs (run_id),
     UNIQUE (iss_repo, iss_fingerprint)
 );
+CREATE TABLE IF NOT EXISTS resolutions (
+    rsl_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rsl_iss_id INTEGER NOT NULL REFERENCES issues (iss_id),
+    rsl_mode TEXT NOT NULL,
+    rsl_state TEXT NOT NULL,
+    rsl_branch TEXT NOT NULL,
+    rsl_worktree TEXT NOT NULL,
+    rsl_base_sha TEXT NOT NULL,
+    rsl_commit_sha TEXT,
+    rsl_model TEXT NOT NULL DEFAULT '',
+    rsl_error TEXT NOT NULL DEFAULT '',
+    rsl_checks_json TEXT NOT NULL DEFAULT '[]',
+    rsl_started_at TEXT NOT NULL,
+    rsl_finished_at TEXT
+);
+-- One active resolution per issue: a second concurrent Resolve click fails this index
+-- instead of racing a check-then-insert.
+CREATE UNIQUE INDEX IF NOT EXISTS resolutions_one_active_per_issue
+    ON resolutions (rsl_iss_id) WHERE rsl_state IN ('queued', 'running', 'checking');
 """
 
 
@@ -68,6 +87,26 @@ class IssueStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     FIXED = "fixed"
     DISMISSED = "dismissed"
+
+
+class ResolutionMode(StrEnum):
+    AGENT = "agent"  # headless fix agent, then the configured checks
+    INTERACTIVE = "interactive"  # a Claude Code session opened in the worktree for you
+
+
+class ResolutionState(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    CHECKING = "checking"
+    READY_FOR_REVIEW = "ready_for_review"  # committed on its branch, checks recorded
+    NO_CHANGES = "no_changes"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    OPENED = "opened"  # interactive mode: the session was launched; the rest is up to you
+
+
+class ResolutionActiveError(Exception):
+    """The issue already has a queued/running/checking resolution."""
 
 
 @dataclass(frozen=True)
@@ -163,6 +202,66 @@ class ReviewStore:
     def set_issue_status(self, issue_id: int, status: IssueStatus) -> bool:
         cursor = self._conn.execute("UPDATE issues SET iss_status = ? WHERE iss_id = ?", (status.value, issue_id))
         return cursor.rowcount == 1
+
+    def get_issue(self, issue_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM issues WHERE iss_id = ?", (issue_id,)).fetchone()
+
+    def issue_head_sha(self, issue_id: int) -> str | None:
+        """The commit the issue was last reported against, so the fix starts from the code
+        the line numbers and evidence describe."""
+        row = self._conn.execute(
+            "SELECT rr.rrn_head_sha FROM issues i JOIN repo_runs rr"
+            " ON rr.rrn_run_id = i.iss_last_run_id AND rr.rrn_repo = i.iss_repo WHERE i.iss_id = ?",
+            (issue_id,),
+        ).fetchone()
+        return str(row["rrn_head_sha"]) if row else None
+
+    def create_resolution(
+        self, issue_id: int, mode: ResolutionMode, state: ResolutionState, branch: str, worktree: str,
+        base_sha: str, started_at: str,
+    ) -> int:
+        try:
+            cursor = self._conn.execute(
+                "INSERT INTO resolutions (rsl_iss_id, rsl_mode, rsl_state, rsl_branch, rsl_worktree,"
+                " rsl_base_sha, rsl_started_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (issue_id, mode.value, state.value, branch, worktree, base_sha, started_at),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ResolutionActiveError(f"Issue {issue_id} already has an active resolution") from exc
+        resolution_id = cursor.lastrowid
+        assert resolution_id is not None  # an INSERT always yields a rowid
+        return resolution_id
+
+    _UPDATABLE_RESOLUTION_COLUMNS = frozenset(
+        {"rsl_state", "rsl_commit_sha", "rsl_model", "rsl_error", "rsl_checks_json", "rsl_finished_at"}
+    )
+
+    def update_resolution(self, resolution_id: int, **fields: str | None) -> None:
+        unknown = fields.keys() - self._UPDATABLE_RESOLUTION_COLUMNS
+        if unknown:
+            raise ValueError(f"Unknown resolution columns: {sorted(unknown)}")
+        assignments = ", ".join(f"{column} = ?" for column in fields)
+        self._conn.execute(
+            f"UPDATE resolutions SET {assignments} WHERE rsl_id = ?",  # noqa: S608 -- columns allowlisted above
+            (*fields.values(), resolution_id),
+        )
+
+    def get_resolution(self, resolution_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM resolutions WHERE rsl_id = ?", (resolution_id,)).fetchone()
+
+    def list_resolutions(self, issue_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM resolutions WHERE rsl_iss_id = ? ORDER BY rsl_id DESC", (issue_id,)
+        ).fetchall()
+
+    def fail_stale_resolutions(self, finished_at: str) -> int:
+        """At server start nothing can still be running: fail whatever a restart orphaned."""
+        cursor = self._conn.execute(
+            "UPDATE resolutions SET rsl_state = 'failed', rsl_error = 'The server restarted while this was running',"
+            " rsl_finished_at = ? WHERE rsl_state IN ('queued', 'running', 'checking')",
+            (finished_at,),
+        )
+        return cursor.rowcount
 
     def list_runs(self) -> list[sqlite3.Row]:
         return self._conn.execute(

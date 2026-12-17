@@ -1,0 +1,209 @@
+# =============================================================================
+# Copyright (c) 2026 ZombieTech LLC. All rights reserved.
+#
+# SPDX-License-Identifier: PolyForm-Strict-1.0.0
+# See LICENSE in the project root for the full terms.
+#
+# Licensing inquiries: license@zombietech.biz
+# =============================================================================
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from repo_reviews.ingest import ingest_new_runs
+from repo_reviews.resolver import ResolveError, Resolver, allowed_tools, build_prompt
+from repo_reviews.store import ResolutionMode, ResolutionState, ReviewStore, connect
+
+RUN_ID = "20261217_010000"
+TERMINAL = {"ready_for_review", "no_changes", "failed", "cancelled", "opened"}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, text=True, capture_output=True, check=True
+    )
+    return result.stdout.strip()
+
+
+class Fixture:
+    def __init__(self, tmp_path: Path) -> None:
+        self.base = tmp_path / "projects"
+        self.repo = self.base / "demo"
+        origin = tmp_path / "origin.git"
+        origin.mkdir()
+        _git(origin, "init", "-q", "--bare", "-b", "main")
+        self.base.mkdir()
+        _git(self.base, "clone", "-q", str(origin), "demo")
+        (self.repo / "m.py").write_text("def avg(xs):\n    return sum(xs) / len(xs)\n", encoding="utf-8")
+        (self.repo / ".repo-review.toml").write_text(
+            f'base_branch = "main"\n[[checks]]\nname = "ok"\ncommand = ["{Path(sys.executable).as_posix()}", "-c", "print(1)"]\n',
+            encoding="utf-8",
+        )
+        _git(self.repo, "checkout", "-q", "-b", "main")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "init")
+        _git(self.repo, "push", "-q", "origin", "main")
+        self.head_sha = _git(self.repo, "rev-parse", "HEAD")
+
+        self.db_path = tmp_path / "reviews.db"
+        runs = tmp_path / "runs"
+        finding = {"severity": "high", "file": "m.py", "line": 2, "issue": "Division by zero", "rationale": "r"}
+        record = {
+            "head_sha": self.head_sha, "checks_skipped_reason": "", "agent_error": "", "findings": [finding],
+            "checks": [], "triage": {"triaged": [{"finding": finding, "verdict": "confirmed",
+                                                  "evidence": "no guard", "suggested_fix": "raise ValueError"}]},
+        }
+        run_dir = runs / RUN_ID / "demo"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        conn = connect(self.db_path)
+        ingest_new_runs(runs, conn)
+        conn.close()
+        self.resolver = Resolver(self.base, tmp_path / "work", tmp_path / "resolutions", self.db_path)
+
+    def issue_status(self) -> str:
+        conn = connect(self.db_path)
+        try:
+            issue = ReviewStore(conn).get_issue(1)
+        finally:
+            conn.close()
+        assert issue is not None
+        return str(issue["iss_status"])
+
+    def wait_for_terminal(self, resolution_id: int) -> str:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            conn = connect(self.db_path)
+            row = ReviewStore(conn).get_resolution(resolution_id)
+            conn.close()
+            if row is not None and row["rsl_state"] in TERMINAL:
+                return str(row["rsl_state"])
+            time.sleep(0.05)
+        raise AssertionError("resolution never finished")
+
+
+@pytest.fixture
+def fx(tmp_path: Path) -> Fixture:
+    return Fixture(tmp_path)
+
+
+def _fake_agent(edit: bool, fail: bool = False):
+    def fake(self: Resolver, resolution_id: int, worktree: Path, prompt: str, check_commands: list[list[str]]) -> str:
+        if fail:
+            raise ResolveError("agent blew up")
+        (self._resolutions_dir / str(resolution_id)).mkdir(parents=True, exist_ok=True)
+        (self._resolutions_dir / str(resolution_id) / "transcript.jsonl").write_text('{"type":"assistant"}\n', encoding="utf-8")
+        if edit:
+            (worktree / "m.py").write_text("def avg(xs):\n    if not xs:\n        raise ValueError\n    return sum(xs) / len(xs)\n", encoding="utf-8")
+        return "claude-test-model"
+    return fake
+
+
+def test_agent_resolution_commits_on_an_evan_branch_and_records_checks(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+
+    assert fx.wait_for_terminal(resolution_id) == "ready_for_review"
+    conn = connect(fx.db_path)
+    store = ReviewStore(conn)
+    row = store.get_resolution(resolution_id)
+    conn.close()
+    assert row is not None
+    assert row["rsl_branch"].startswith("evan-fix-demo-issue-1-")
+    assert row["rsl_base_sha"] == fx.head_sha  # started from the commit the issue was reported against
+    assert fx.issue_status() == "in_progress"
+    assert [c["passed"] for c in json.loads(row["rsl_checks_json"])] == [True]
+    message = _git(fx.repo, "log", "-1", "--format=%B", row["rsl_branch"])
+    assert "AI-Model: claude-test-model" in message
+    assert "Resolves review issue #1" in message
+    assert "ValueError" in (fx.resolver.diff(resolution_id) or "")
+    assert _git(fx.repo, "status", "--porcelain") == ""  # the project's own checkout is untouched
+    assert _git(fx.repo, "rev-parse", "main") == fx.head_sha
+
+
+def test_an_agent_that_changes_nothing_hands_the_issue_back(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=False))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+
+    assert fx.wait_for_terminal(resolution_id) == "no_changes"
+    assert fx.issue_status() == "open"
+
+
+def test_an_agent_failure_is_recorded_and_reopens_the_issue(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=False, fail=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+
+    assert fx.wait_for_terminal(resolution_id) == "failed"
+    conn = connect(fx.db_path)
+    row = ReviewStore(conn).get_resolution(resolution_id)
+    conn.close()
+    assert row is not None and "agent blew up" in row["rsl_error"]
+
+
+def test_a_second_resolve_while_one_is_active_is_refused(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    def slow(self: Resolver, resolution_id: int, worktree: Path, prompt: str, check_commands: list[list[str]]) -> str:
+        release.wait(10)
+        return ""
+
+    monkeypatch.setattr(Resolver, "_stream_agent", slow)
+    first = fx.resolver.start(1, ResolutionMode.AGENT)
+    with pytest.raises(ResolveError, match="already has"):
+        fx.resolver.start(1, ResolutionMode.AGENT)
+    release.set()
+    fx.wait_for_terminal(first)
+
+
+def test_interactive_mode_opens_a_terminal_and_does_not_run_an_agent(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[Path] = []
+    monkeypatch.setattr(Resolver, "_open_terminal", staticmethod(lambda rid, worktree, task, task_dir: opened.append(task)))
+    resolution_id = fx.resolver.start(1, ResolutionMode.INTERACTIVE)
+
+    assert fx.wait_for_terminal(resolution_id) == "opened"
+    assert "Division by zero" in opened[0].read_text(encoding="utf-8")
+
+
+def test_unknown_issue_is_a_clear_error(fx: Fixture) -> None:
+    with pytest.raises(ResolveError, match="Issue not found"):
+        fx.resolver.start(999, ResolutionMode.AGENT)
+
+
+def test_a_restart_fails_resolutions_it_orphaned(fx: Fixture, tmp_path: Path) -> None:
+    conn = connect(fx.db_path)
+    store = ReviewStore(conn)
+    rid = store.create_resolution(1, ResolutionMode.AGENT, ResolutionState.RUNNING, "b", "w", "sha", "t")
+    conn.commit()
+    conn.close()
+
+    Resolver(fx.base, tmp_path / "work", tmp_path / "resolutions", fx.db_path)
+
+    conn = connect(fx.db_path)
+    row = ReviewStore(conn).get_resolution(rid)
+    conn.close()
+    assert row is not None and row["rsl_state"] == "failed" and "restarted" in row["rsl_error"]
+
+
+def test_cancel_returns_false_when_nothing_is_running(fx: Fixture) -> None:
+    assert fx.resolver.cancel(123) is False
+
+
+def test_the_agent_gets_file_tools_and_only_the_projects_own_check_commands() -> None:
+    tools = allowed_tools([["uv", "run", "pytest", "-q"], ["ruff", "check", "."]])
+    assert tools == "Read,Grep,Glob,Edit,Write,Bash(uv run pytest -q:*),Bash(ruff check .:*)"
+    assert "Bash" not in allowed_tools([]).split(",")  # with no checks configured there is no shell at all
+
+
+def test_the_prompt_names_the_issue_and_forbids_pushing(fx: Fixture) -> None:
+    conn = connect(fx.db_path)
+    issue = ReviewStore(conn).get_issue(1)
+    conn.close()
+    assert issue is not None
+    prompt = build_prompt(issue, ["uv run pytest -q"])
+    assert "Division by zero" in prompt and "m.py:2" in prompt and "uv run pytest -q" in prompt
+    assert "Do not commit or push" in prompt

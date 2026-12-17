@@ -14,6 +14,8 @@ from flask.testing import FlaskClient
 
 from repo_reviews.api import create_app
 from repo_reviews.origin import is_trusted_api_write_origin
+from repo_reviews.resolver import ResolveError, Resolver
+from repo_reviews.store import ResolutionMode
 
 RUN_ID = "20261217_010000"
 
@@ -106,3 +108,57 @@ def test_built_ui_is_served_and_assets_cannot_escape(tmp_path: Path) -> None:
     assert "root" in ui_client.get("/").get_data(as_text=True)
     assert ui_client.get("/assets/a.js").status_code == 200
     assert ui_client.get("/assets/../../secret.txt").status_code == 404
+
+
+class _StubResolver(Resolver):
+    """Resolver whose start() skips git and the agent: the API's own mapping is what's under test."""
+
+    def __init__(self, tmp_path: Path, outcome: ResolveError | int) -> None:
+        super().__init__(tmp_path, tmp_path / "work", tmp_path / "resolutions", tmp_path / "reviews.db")
+        self._outcome = outcome
+
+    def start(self, issue_id: int, mode: ResolutionMode) -> int:
+        if isinstance(self._outcome, ResolveError):
+            raise self._outcome
+        return self._outcome
+
+
+def _client_with_resolver(tmp_path: Path, client_fixture: FlaskClient, outcome: ResolveError | int) -> FlaskClient:
+    client_fixture.get("/api/runs")  # ingest the fixture run so issue 1 exists
+    return create_app(tmp_path / "runs", tmp_path / "reviews.db", None, _StubResolver(tmp_path, outcome)).test_client()
+
+
+def test_resolve_returns_202_with_the_resolution_id(client: FlaskClient, tmp_path: Path) -> None:
+    resolving = _client_with_resolver(tmp_path, client, 7)
+    response = resolving.post("/api/issues/1/resolve", json={"mode": "agent"})
+    assert response.status_code == 202
+    assert response.get_json() == {"resolutionId": 7}
+
+
+@pytest.mark.parametrize(
+    ("message", "status"),
+    [("Issue not found", 404), ("This issue already has a resolution running", 409), ("Could not start the resolution: OSError", 502)],
+)
+def test_resolve_errors_map_to_status_codes(client: FlaskClient, tmp_path: Path, message: str, status: int) -> None:
+    resolving = _client_with_resolver(tmp_path, client, ResolveError(message))
+    assert resolving.post("/api/issues/1/resolve", json={"mode": "agent"}).status_code == status
+
+
+def test_resolve_rejects_a_bad_mode_and_a_cross_origin_post(client: FlaskClient, tmp_path: Path) -> None:
+    resolving = _client_with_resolver(tmp_path, client, 7)
+    assert resolving.post("/api/issues/1/resolve", json={"mode": "shell"}).status_code == 400
+    evil = resolving.post("/api/issues/1/resolve", json={"mode": "agent"}, headers={"Origin": "https://evil.example"})
+    assert evil.status_code == 403
+
+
+def test_resolving_is_reported_unavailable_without_a_resolver(client: FlaskClient) -> None:
+    assert client.post("/api/issues/1/resolve", json={"mode": "agent"}).status_code == 501
+    assert client.get("/api/resolutions/1/transcript").status_code == 501
+
+
+def test_unknown_resolution_and_idle_cancel(client: FlaskClient, tmp_path: Path) -> None:
+    resolving = _client_with_resolver(tmp_path, client, 7)
+    assert resolving.get("/api/resolutions/99").status_code == 404
+    assert resolving.get("/api/resolutions/99/diff").status_code == 404
+    assert resolving.post("/api/resolutions/99/cancel").status_code == 409
+    assert resolving.get("/api/resolutions/99/transcript").get_json() == {"events": [], "next": 0}

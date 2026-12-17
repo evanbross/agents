@@ -13,7 +13,7 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from repo_reviews.config import ConfigError, load_repos_file
+from repo_reviews.config import ConfigError, load_repos_file, resolve_scan_base
 from repo_reviews.paths import AppPaths
 from repo_reviews.pipeline import review_repo
 
@@ -44,7 +44,7 @@ def run_review(paths: AppPaths, incremental: bool) -> Path:
     log.info("Starting repo review (%s). Log: %s", "incremental" if incremental else "whole project", log_file)
 
     repos_file = load_repos_file(paths.repos_file)
-    scan_base = Path(repos_file.scan_base) if repos_file.scan_base else paths.home.parents[1]
+    scan_base = resolve_scan_base(repos_file, paths.home)
     run_dir = paths.runs_dir / datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     sections: list[str] = []
     for repo_name in repos_file.repos:

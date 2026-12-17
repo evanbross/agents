@@ -14,10 +14,13 @@
 """
 
 import argparse
+import logging
 from pathlib import Path
 
 from repo_reviews.api import create_app
-from repo_reviews.paths import resolve_paths
+from repo_reviews.config import ConfigError, load_repos_file, resolve_scan_base
+from repo_reviews.paths import AppPaths, resolve_paths
+from repo_reviews.resolver import Resolver
 from repo_reviews.runner import run_review
 
 HOST = "127.0.0.1"  # loopback only: the UI can launch agents, so it must not be network-reachable
@@ -36,13 +39,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_resolver(paths: AppPaths) -> Resolver | None:
+    """Resolving needs to know where the repos are; without a readable repos.toml the GUI
+    still works for reviewing, with the Resolve button disabled."""
+    try:
+        scan_base = resolve_scan_base(load_repos_file(paths.repos_file), paths.home)
+    except (ConfigError, OSError) as exc:
+        logging.getLogger("repo_review").warning("Resolve disabled: cannot read %s (%s)", paths.repos_file, exc)
+        return None
+    return Resolver(scan_base, paths.work_dir, paths.resolutions_dir, paths.db_path)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     paths = resolve_paths(args.home)
     if args.command == "run":
         run_review(paths, args.incremental)
     else:
-        create_app(paths.runs_dir, paths.db_path, paths.ui_dist).run(host=HOST, port=PORT)
+        resolver = build_resolver(paths)
+        create_app(paths.runs_dir, paths.db_path, paths.ui_dist, resolver).run(host=HOST, port=PORT)
 
 
 if __name__ == "__main__":

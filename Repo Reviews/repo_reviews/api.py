@@ -8,6 +8,7 @@
 # =============================================================================
 """Flask API behind the review GUI. Built by a factory so tests never touch real files."""
 
+import json
 import logging
 import sqlite3
 from collections.abc import Iterator
@@ -19,7 +20,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from repo_reviews.ingest import ingest_new_runs
 from repo_reviews.origin import is_trusted_api_write_origin
-from repo_reviews.store import IssueStatus, ReviewStore, connect
+from repo_reviews.resolver import ResolveError, Resolver
+from repo_reviews.store import IssueStatus, ResolutionMode, ReviewStore, connect
 
 log = logging.getLogger("repo_review")
 
@@ -29,6 +31,12 @@ DEV_UI_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]  # Vite dev 
 review_bp = Blueprint("review", __name__)
 
 
+class ResolveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: ResolutionMode
+
+
 class StatusBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -36,11 +44,12 @@ class StatusBody(BaseModel):
 
 
 # ai: claude-sonnet-5-5 | 2026-12-17
-def create_app(runs_dir: Path, db_path: Path, ui_dir: Path | None = None) -> Flask:
+def create_app(runs_dir: Path, db_path: Path, ui_dir: Path | None = None, resolver: Resolver | None = None) -> Flask:
     # static_folder=None: Flask's built-in static route would shadow the catch-all below.
     app = Flask(__name__, static_folder=None)
     app.config["RUNS_DIR"] = runs_dir
     app.config["DB_PATH"] = db_path
+    app.config["RESOLVER"] = resolver
 
     @app.before_request
     def reject_cross_origin_writes() -> tuple[Response, int] | None:
@@ -154,3 +163,81 @@ def get_check_output(check_id: int) -> tuple[Response, int] | Response:
     if not path.is_relative_to(runs_dir) or not path.is_file():
         return jsonify({"error": "Output file not available"}), 404
     return Response(path.read_text(encoding="utf-8", errors="replace"), mimetype="text/plain")
+
+
+def _resolution_json(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "id": row["rsl_id"], "issueId": row["rsl_iss_id"], "mode": row["rsl_mode"], "state": row["rsl_state"],
+        "branch": row["rsl_branch"], "worktree": row["rsl_worktree"], "baseSha": row["rsl_base_sha"],
+        "commitSha": row["rsl_commit_sha"], "model": row["rsl_model"], "error": row["rsl_error"],
+        "checks": json.loads(row["rsl_checks_json"]), "startedAt": row["rsl_started_at"],
+        "finishedAt": row["rsl_finished_at"],
+    }
+
+
+def _resolver() -> Resolver | None:
+    resolver: Resolver | None = current_app.config["RESOLVER"]
+    return resolver
+
+
+@review_bp.post("/issues/<int:issue_id>/resolve")
+def resolve_issue(issue_id: int) -> tuple[Response, int]:
+    resolver = _resolver()
+    if resolver is None:
+        return jsonify({"error": "Resolving is not enabled on this server"}), 501
+    try:
+        body = ResolveBody.model_validate(request.get_json(silent=True) or {})
+    except ValidationError:
+        return jsonify({"error": "Body must be {\"mode\": agent|interactive}"}), 400
+    try:
+        resolution_id = resolver.start(issue_id, body.mode)
+    except ResolveError as exc:
+        status = 404 if str(exc) == "Issue not found" else 409 if "already has" in str(exc) else 502
+        return jsonify({"error": str(exc)}), status
+    return jsonify({"resolutionId": resolution_id}), 202
+
+
+@review_bp.get("/issues/<int:issue_id>/resolutions")
+def list_resolutions(issue_id: int) -> Response:
+    with _store() as store:
+        return jsonify([_resolution_json(row) for row in store.list_resolutions(issue_id)])
+
+
+@review_bp.get("/resolutions/<int:resolution_id>")
+def get_resolution(resolution_id: int) -> tuple[Response, int] | Response:
+    with _store() as store:
+        row = store.get_resolution(resolution_id)
+    if row is None:
+        return jsonify({"error": "Resolution not found"}), 404
+    return jsonify(_resolution_json(row))
+
+
+@review_bp.get("/resolutions/<int:resolution_id>/transcript")
+def get_transcript(resolution_id: int) -> tuple[Response, int] | Response:
+    resolver = _resolver()
+    if resolver is None:
+        return jsonify({"error": "Resolving is not enabled on this server"}), 501
+    after = max(request.args.get("after", default=0, type=int), 0)
+    events, next_index = resolver.transcript(resolution_id, after)
+    return jsonify({"events": events, "next": next_index})
+
+
+@review_bp.get("/resolutions/<int:resolution_id>/diff")
+def get_resolution_diff(resolution_id: int) -> tuple[Response, int] | Response:
+    resolver = _resolver()
+    if resolver is None:
+        return jsonify({"error": "Resolving is not enabled on this server"}), 501
+    diff = resolver.diff(resolution_id)
+    if diff is None:
+        return jsonify({"error": "No committed change to show yet"}), 404
+    return Response(diff, mimetype="text/plain")
+
+
+@review_bp.post("/resolutions/<int:resolution_id>/cancel")
+def cancel_resolution(resolution_id: int) -> tuple[Response, int] | Response:
+    resolver = _resolver()
+    if resolver is None:
+        return jsonify({"error": "Resolving is not enabled on this server"}), 501
+    if not resolver.cancel(resolution_id):
+        return jsonify({"error": "That resolution is not running"}), 409
+    return jsonify({"id": resolution_id, "cancelling": True})
