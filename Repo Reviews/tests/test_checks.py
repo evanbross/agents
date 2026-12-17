@@ -9,7 +9,12 @@
 import sys
 from pathlib import Path
 
-from repo_reviews.checks import copy_untracked_files, detect_checks, failed_prerequisites, run_checks
+from repo_reviews.checks import (
+    copy_untracked_files,
+    detect_checks,
+    failed_prerequisites,
+    run_checks,
+)
 from repo_reviews.config import CommandSpec, ProjectConfig
 
 

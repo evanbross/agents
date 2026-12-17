@@ -50,3 +50,7 @@ select { background: var(--panel); color: var(--text); border: 1px solid var(--l
 .summary { margin-top: 12px; }
 .summary h1, .summary h2 { font-size: 15px; margin: 12px 0 4px; }
 .summary p, .summary ul, .summary ol { margin: 4px 0; }
+.resolution { margin-top: 14px; padding-top: 4px; border-top: 1px dashed var(--line); }
+.resolution-latest { margin-top: 8px; }
+.resolution-latest details { margin-top: 8px; }
+.resolution code { font-size: 12px; }

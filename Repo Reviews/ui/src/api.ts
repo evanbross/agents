@@ -7,7 +7,7 @@
  * Licensing inquiries: license@zombietech.biz
  */
 import { useEffect, useState } from "react";
-import type { IssueStatus } from "./types";
+import type { IssueStatus, ResolutionMode } from "./types";
 
 async function readError(res: Response): Promise<string> {
   try {
@@ -30,6 +30,20 @@ export async function setIssueStatus(issueId: number, status: IssueStatus): Prom
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
   });
+  if (!res.ok) throw new Error(await readError(res));
+}
+
+export async function startResolution(issueId: number, mode: ResolutionMode): Promise<void> {
+  const res = await fetch(`/api/issues/${issueId}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+}
+
+export async function cancelResolution(resolutionId: number): Promise<void> {
+  const res = await fetch(`/api/resolutions/${resolutionId}/cancel`, { method: "POST" });
   if (!res.ok) throw new Error(await readError(res));
 }
 

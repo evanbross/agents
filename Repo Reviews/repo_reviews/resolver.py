@@ -28,14 +28,19 @@ from repo_reviews.config import load_project_config
 from repo_reviews.pipeline import default_branch
 from repo_reviews.shell import resolve_executable, run
 from repo_reviews.store import (
-    IssueStatus, ResolutionActiveError, ResolutionMode, ResolutionState, ReviewStore, connect,
+    IssueStatus,
+    ResolutionActiveError,
+    ResolutionMode,
+    ResolutionState,
+    ReviewStore,
+    connect,
 )
 
 log = logging.getLogger("repo_review")
 
 AGENT_TIMEOUT_SECONDS = 45 * 60
 AGENT_MAX_TURNS = 40
-EDIT_TOOLS = "Read,Grep,Glob,Edit,Write"
+AGENT_TOOLS = "Read,Grep,Glob,Edit,Write"
 TITLE_MAX_CHARS = 72
 
 
@@ -43,10 +48,20 @@ class ResolveError(Exception):
     """A resolution could not be started; the message is safe to show to the user."""
 
 
-def allowed_tools(check_commands: list[list[str]]) -> str:
-    """The agent's whole tool allowlist: file tools, plus Bash limited to the project's own
-    configured check commands. There is no general shell, so it cannot push or reach the network."""
-    return ",".join([EDIT_TOOLS, *(f"Bash({' '.join(command)}:*)" for command in check_commands)])
+def agent_command(prompt: str) -> list[str]:
+    """The headless agent's command line. Restriction is by construction, not by allowlist:
+    --allowedTools only pre-approves tools, and anything else falls back to the user's own
+    settings (a live run found PowerShell, Gmail and Drive tools all reachable that way).
+    Here the agent is given only file tools (--tools); acceptEdits approves edits inside its
+    working directory only, and anything else (outside paths, other tools) cannot be
+    approved in a headless run, so it is denied. No MCP servers or user settings are loaded.
+    It has no shell, so it cannot push or reach the network; the checks run after it."""
+    return [
+        "claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
+        "--tools", AGENT_TOOLS, "--permission-mode", "acceptEdits",
+        "--strict-mcp-config", "--setting-sources", "project", "--disable-slash-commands",
+        "--max-turns", str(AGENT_MAX_TURNS),
+    ]
 
 
 def build_prompt(issue: sqlite3.Row, check_commands: list[str]) -> str:
@@ -63,9 +78,10 @@ def build_prompt(issue: sqlite3.Row, check_commands: list[str]) -> str:
         "- Read the code first and confirm the issue is real. If it is not, change nothing and say why.\n"
         "- Make the smallest change that fixes it, and add or update a test that fails without the fix.\n"
         "- Follow the project's own CLAUDE.md / AGENTS.md and its coding standards.\n"
-        "- Do not touch unrelated files. Do not commit or push; the tool commits your changes afterwards.\n"
-        "- You may run only these check commands to verify your work:\n"
+        "- Do not touch unrelated files. Do not try to commit or push; the tool commits your changes afterwards.\n"
+        "- You cannot run commands. After you finish, the tool commits your change and runs these checks:\n"
         f"{checks}\n"
+        "  so write the change and the test carefully enough that they will pass.\n"
         "Finish with a short summary of what you changed and why."
     )
 
@@ -193,7 +209,7 @@ class Resolver:
             f'@echo off\r\ncd /d "{worktree}"\r\nclaude "Read {task_file} and carry out the task it describes."\r\n',
             encoding="utf-8",
         )
-        subprocess.Popen(  # noqa: S603 -- fixed argv; the launcher is a file this tool just wrote
+        subprocess.Popen(
             ["cmd", "/c", "start", f"Resolve issue (resolution {resolution_id})", "cmd", "/k", str(launcher)],
             stdin=subprocess.DEVNULL,
         )
@@ -223,7 +239,7 @@ class Resolver:
             with self._store() as store:
                 store.update_resolution(resolution_id, rsl_state=ResolutionState.RUNNING.value)
             config = load_project_config(repo_dir)
-            model = self._stream_agent(resolution_id, worktree, prompt, [c.command for c in config.checks])
+            model = self._stream_agent(resolution_id, worktree, prompt)
             with self._lock:
                 cancelled = resolution_id in self._cancelled
                 self._cancelled.discard(resolution_id)
@@ -247,23 +263,17 @@ class Resolver:
             checks_json = json.dumps([{**asdict(r), "passed": r.passed} for r in results])
             self._finish(resolution_id, ResolutionState.READY_FOR_REVIEW, commit_sha=commit_sha,
                          model=model, checks_json=checks_json)
-        except Exception as exc:  # noqa: BLE001 -- worker-thread boundary: record, never lose
+        except Exception as exc:
             log.exception("Resolution %d failed.", resolution_id)
             self._finish(resolution_id, ResolutionState.FAILED, error=f"{type(exc).__name__}: {exc}")
 
-    def _stream_agent(
-        self, resolution_id: int, worktree: Path, prompt: str, check_commands: list[list[str]]
-    ) -> str:
+    def _stream_agent(self, resolution_id: int, worktree: Path, prompt: str) -> str:
         """Run the headless agent, appending each stream-json event to the transcript. Returns the model id."""
-        tools = allowed_tools(check_commands)
-        cmd = resolve_executable(
-            ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
-             "--allowedTools", tools, "--max-turns", str(AGENT_MAX_TURNS)]
-        )
+        cmd = resolve_executable(agent_command(prompt))
         transcript = self._resolutions_dir / str(resolution_id) / "transcript.jsonl"
         transcript.parent.mkdir(parents=True, exist_ok=True)
         model = ""
-        process = subprocess.Popen(  # noqa: S603 -- argv built from fixed parts and the project's own config
+        process = subprocess.Popen(
             cmd, cwd=worktree, text=True, encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )

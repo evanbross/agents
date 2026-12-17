@@ -9,6 +9,7 @@
 import { useMemo, useState } from "react";
 import { setIssueStatus, useFetch } from "./api";
 import { ACTIVE_STATUSES, filterIssues } from "./issues";
+import { ResolutionPanel } from "./ResolutionPanel";
 import type { Issue, IssueStatus } from "./types";
 
 const ALL_STATUSES: IssueStatus[] = ["open", "in_progress", "fixed", "dismissed"];
@@ -126,6 +127,7 @@ export function IssuesView({ reloadKey, onChanged }: Props) {
                 <p className="muted">
                   First seen {issue.firstRunId}, last seen {issue.lastRunId}
                 </p>
+                <ResolutionPanel issueId={issue.id} onChanged={onChanged} />
                 <div className="actions">
                   {ACTIONS[issue.status].map((action) => (
                     <button key={action.status} disabled={busyId !== null} onClick={() => void changeStatus(issue.id, action.status)}>

@@ -55,3 +55,49 @@ export interface Issue {
   firstRunId: string;
   lastRunId: string;
 }
+
+export type ResolutionMode = "agent" | "interactive";
+export type ResolutionState =
+  | "queued"
+  | "running"
+  | "checking"
+  | "ready_for_review"
+  | "no_changes"
+  | "failed"
+  | "cancelled"
+  | "opened";
+
+export interface ResolutionCheck {
+  name: string;
+  exit_code: number | null;
+  note: string;
+  passed: boolean;
+}
+
+export interface Resolution {
+  id: number;
+  issueId: number;
+  mode: ResolutionMode;
+  state: ResolutionState;
+  branch: string;
+  worktree: string;
+  baseSha: string;
+  commitSha: string | null;
+  model: string;
+  error: string;
+  checks: ResolutionCheck[];
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+/** One line of the agent's stream-json transcript. Only the parts the UI reads are typed. */
+export interface TranscriptEvent {
+  type: string;
+  result?: string;
+  message?: { content?: Array<{ type: string; text?: string; name?: string; input?: Record<string, unknown> }> };
+}
+
+export interface TranscriptPage {
+  events: TranscriptEvent[];
+  next: number;
+}

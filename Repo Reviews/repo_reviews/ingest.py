@@ -9,7 +9,6 @@
 """Load runs/<run_id>/<repo>/run.json into the store. Idempotent: already-loaded runs are skipped."""
 
 import hashlib
-import json
 import logging
 import re
 import sqlite3

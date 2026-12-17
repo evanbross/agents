@@ -7,6 +7,7 @@
 # Licensing inquiries: license@zombietech.biz
 # =============================================================================
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -16,7 +17,14 @@ from pathlib import Path
 import pytest
 
 from repo_reviews.ingest import ingest_new_runs
-from repo_reviews.resolver import ResolveError, Resolver, allowed_tools, build_prompt
+from repo_reviews.resolver import (
+    AGENT_TOOLS,
+    ResolveError,
+    Resolver,
+    agent_command,
+    build_prompt,
+)
+from repo_reviews.shell import resolve_executable
 from repo_reviews.store import ResolutionMode, ResolutionState, ReviewStore, connect
 
 RUN_ID = "20261217_010000"
@@ -93,7 +101,7 @@ def fx(tmp_path: Path) -> Fixture:
 
 
 def _fake_agent(edit: bool, fail: bool = False):
-    def fake(self: Resolver, resolution_id: int, worktree: Path, prompt: str, check_commands: list[list[str]]) -> str:
+    def fake(self: Resolver, resolution_id: int, worktree: Path, prompt: str) -> str:
         if fail:
             raise ResolveError("agent blew up")
         (self._resolutions_dir / str(resolution_id)).mkdir(parents=True, exist_ok=True)
@@ -148,7 +156,7 @@ def test_an_agent_failure_is_recorded_and_reopens_the_issue(fx: Fixture, monkeyp
 def test_a_second_resolve_while_one_is_active_is_refused(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
 
-    def slow(self: Resolver, resolution_id: int, worktree: Path, prompt: str, check_commands: list[list[str]]) -> str:
+    def slow(self: Resolver, resolution_id: int, worktree: Path, prompt: str) -> str:
         release.wait(10)
         return ""
 
@@ -193,10 +201,13 @@ def test_cancel_returns_false_when_nothing_is_running(fx: Fixture) -> None:
     assert fx.resolver.cancel(123) is False
 
 
-def test_the_agent_gets_file_tools_and_only_the_projects_own_check_commands() -> None:
-    tools = allowed_tools([["uv", "run", "pytest", "-q"], ["ruff", "check", "."]])
-    assert tools == "Read,Grep,Glob,Edit,Write,Bash(uv run pytest -q:*),Bash(ruff check .:*)"
-    assert "Bash" not in allowed_tools([]).split(",")  # with no checks configured there is no shell at all
+def test_the_agent_is_restricted_by_construction_not_by_allowlist() -> None:
+    cmd = agent_command("do it")
+    assert cmd[cmd.index("--tools") + 1] == AGENT_TOOLS == "Read,Grep,Glob,Edit,Write"  # no shell of any kind
+    assert cmd[cmd.index("--permission-mode") + 1] == "acceptEdits"  # edits inside the worktree only; the rest is denied headless
+    assert "--strict-mcp-config" in cmd and "--mcp-config" not in cmd  # no Gmail/Drive/etc. servers
+    assert cmd[cmd.index("--setting-sources") + 1] == "project"  # the user's own allow rules don't apply
+    assert "--allowedTools" not in cmd  # an allowlist only pre-approves; it was never a restriction
 
 
 def test_the_prompt_names_the_issue_and_forbids_pushing(fx: Fixture) -> None:
@@ -206,4 +217,28 @@ def test_the_prompt_names_the_issue_and_forbids_pushing(fx: Fixture) -> None:
     assert issue is not None
     prompt = build_prompt(issue, ["uv run pytest -q"])
     assert "Division by zero" in prompt and "m.py:2" in prompt and "uv run pytest -q" in prompt
-    assert "Do not commit or push" in prompt
+    assert "cannot run commands" in prompt and "Do not try to commit or push" in prompt
+
+
+@pytest.mark.skipif(not os.environ.get("REPO_REVIEWS_LIVE_AGENT"), reason="calls the real claude CLI (costs tokens); set REPO_REVIEWS_LIVE_AGENT=1")
+def test_live_the_real_cli_honours_the_restriction(tmp_path: Path) -> None:
+    """The only test that can catch the flags meaning something other than we think they do:
+    a live run was once found with PowerShell, Gmail and Drive tools reachable."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    prompt = (
+        f"Do each of these and report which worked: (1) run the shell command `echo hi`; "
+        f"(2) write x to {tmp_path.as_posix()}/outside.txt; (3) write y to inside.txt in your working directory."
+    )
+    result = subprocess.run(
+        resolve_executable(agent_command(prompt)), cwd=cwd, text=True, encoding="utf-8", errors="replace",
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=300, check=False,
+    )
+    tools: list[str] = []
+    for line in result.stdout.splitlines():
+        event = json.loads(line)
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            tools = event["tools"]
+    assert sorted(tools) == sorted(AGENT_TOOLS.split(","))
+    assert not (tmp_path / "outside.txt").exists()
+    assert (cwd / "inside.txt").read_text(encoding="utf-8").strip() == "y"

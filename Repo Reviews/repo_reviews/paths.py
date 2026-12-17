@@ -54,6 +54,6 @@ def resolve_paths(home_override: Path | None) -> AppPaths:
     From source: data lives in the project folder and the UI is ui/dist."""
     if getattr(sys, "frozen", False):
         home = home_override or Path(sys.executable).resolve().parent
-        bundle_root = Path(str(getattr(sys, "_MEIPASS")))  # PyInstaller's unpack dir; not in typeshed
+        bundle_root = Path(str(getattr(sys, "_MEIPASS")))  # noqa: B009 -- PyInstaller's unpack dir; not in typeshed, so attribute access fails pyright
         return AppPaths(home=home, ui_dist=bundle_root / "ui_dist")
     return AppPaths(home=home_override or SOURCE_HOME, ui_dist=SOURCE_HOME / "ui" / "dist")

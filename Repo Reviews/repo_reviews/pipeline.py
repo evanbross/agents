@@ -18,7 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from repo_reviews import agents
-from repo_reviews.checks import copy_untracked_files, detect_checks, failed_prerequisites, run_checks
+from repo_reviews.checks import (
+    copy_untracked_files,
+    detect_checks,
+    failed_prerequisites,
+    run_checks,
+)
 from repo_reviews.config import ProjectConfig, load_project_config
 from repo_reviews.models import CheckResult, Finding, TriageReport
 from repo_reviews.shell import run

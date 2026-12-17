@@ -242,7 +242,7 @@ class ReviewStore:
             raise ValueError(f"Unknown resolution columns: {sorted(unknown)}")
         assignments = ", ".join(f"{column} = ?" for column in fields)
         self._conn.execute(
-            f"UPDATE resolutions SET {assignments} WHERE rsl_id = ?",  # noqa: S608 -- columns allowlisted above
+            f"UPDATE resolutions SET {assignments} WHERE rsl_id = ?",
             (*fields.values(), resolution_id),
         )
 
