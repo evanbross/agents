@@ -8,3 +8,6 @@ state/
 reviews.db
 ui/node_modules/
 ui/dist/
+build/
+dist/
+*.spec

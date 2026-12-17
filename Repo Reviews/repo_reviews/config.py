@@ -44,14 +44,15 @@ class ReposFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repos: list[str]
+    scan_base: str | None = None  # folder holding the repos; default: two levels above the tool's home
 
 
 class ConfigError(ValueError):
     """A config file exists but is invalid; the message names the file."""
 
 
-def load_repo_names(repos_file: Path) -> list[str]:
-    return _load_toml_model(repos_file, ReposFile).repos
+def load_repos_file(repos_file: Path) -> ReposFile:
+    return _load_toml_model(repos_file, ReposFile)
 
 
 def load_project_config(repo_dir: Path) -> ProjectConfig:

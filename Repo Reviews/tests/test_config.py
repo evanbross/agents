@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from repo_reviews.config import ConfigError, load_project_config, load_repo_names
+from repo_reviews.config import ConfigError, load_project_config, load_repos_file
 
 
 def test_missing_project_config_gives_defaults(tmp_path: Path) -> None:
@@ -40,4 +40,6 @@ def test_unknown_key_is_rejected_with_the_file_named(tmp_path: Path) -> None:
 def test_repo_names_load(tmp_path: Path) -> None:
     repos_file = tmp_path / "repos.toml"
     repos_file.write_text('repos = ["a", "b"]\n', encoding="utf-8")
-    assert load_repo_names(repos_file) == ["a", "b"]
+    loaded = load_repos_file(repos_file)
+    assert loaded.repos == ["a", "b"]
+    assert loaded.scan_base is None

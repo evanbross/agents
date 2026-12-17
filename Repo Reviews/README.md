@@ -34,8 +34,8 @@ auto-detected (pytest or `npm test`).
 ## Running
 
 ```
-uv run python repo_review.py                # whole project
-uv run python repo_review.py --incremental  # commits since the last run
+uv run python cli.py run                # whole project
+uv run python cli.py run --incremental  # commits since the last run
 ```
 
 Logs go to `logs/<timestamp>.log` (console shows INFO+, the file captures DEBUG+,
@@ -45,7 +45,7 @@ including every subprocess command run).
 
 ```
 cd ui && npm install && npm run build   # once, and after UI changes
-uv run python review_gui.py             # http://127.0.0.1:5055 (loopback only)
+uv run python cli.py gui                # http://127.0.0.1:5055 (loopback only)
 ```
 
 The server ingests new `runs/` folders into `reviews.db` (an index; the run files stay the
@@ -53,3 +53,15 @@ record) and serves the UI. **Issues** lists findings across all nights with a st
 set (open, in progress, fixed, dismissed) that persists; a fixed issue that reappears
 reopens. **Runs** shows each night's checks (with output) and the digest. For UI
 development run `npm run dev` in `ui/` (proxies `/api` to the server).
+
+## Single executable (spike)
+
+```
+cd ui && npm run build && cd ..
+uv run pyinstaller --onefile --name repo-reviews --add-data "ui/dist;ui_dist" cli.py
+dist/repo-reviews.exe --home <folder with repos.toml> run     # or: gui
+```
+
+The exe bundles Python and the built UI (about 18 MB). It still needs `git`, `claude` and
+`codex` on `PATH`. Data (`runs/`, `state/`, `logs/`, `reviews.db`) goes in `--home`, default
+the exe's own folder. `repos.toml` may set `scan_base` to the folder that holds the repos.

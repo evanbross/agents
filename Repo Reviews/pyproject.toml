@@ -10,11 +10,15 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "pyright>=1.1.414"]
+dev = [
+    "pytest>=8",
+    "pyright>=1.1.414",
+    "pyinstaller>=6.22.3",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.pyright]
-include = ["repo_review.py", "repo_reviews", "tests"]
+include = ["cli.py", "repo_reviews", "tests"]
