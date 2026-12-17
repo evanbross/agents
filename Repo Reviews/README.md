@@ -40,3 +40,16 @@ uv run python repo_review.py --incremental  # commits since the last run
 
 Logs go to `logs/<timestamp>.log` (console shows INFO+, the file captures DEBUG+,
 including every subprocess command run).
+
+## Review GUI
+
+```
+cd ui && npm install && npm run build   # once, and after UI changes
+uv run python review_gui.py             # http://127.0.0.1:5055 (loopback only)
+```
+
+The server ingests new `runs/` folders into `reviews.db` (an index; the run files stay the
+record) and serves the UI. **Issues** lists findings across all nights with a status you
+set (open, in progress, fixed, dismissed) that persists; a fixed issue that reappears
+reopens. **Runs** shows each night's checks (with output) and the digest. For UI
+development run `npm run dev` in `ui/` (proxies `/api` to the server).

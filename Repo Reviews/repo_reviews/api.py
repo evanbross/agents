@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from flask import Blueprint, Flask, Response, current_app, jsonify, request
+from flask import Blueprint, Flask, Response, current_app, jsonify, request, send_from_directory
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from repo_reviews.ingest import ingest_new_runs
@@ -36,8 +36,9 @@ class StatusBody(BaseModel):
 
 
 # ai: claude-sonnet-5-5 | 2026-12-17
-def create_app(runs_dir: Path, db_path: Path) -> Flask:
-    app = Flask(__name__)
+def create_app(runs_dir: Path, db_path: Path, ui_dir: Path | None = None) -> Flask:
+    # static_folder=None: Flask's built-in static route would shadow the catch-all below.
+    app = Flask(__name__, static_folder=None)
     app.config["RUNS_DIR"] = runs_dir
     app.config["DB_PATH"] = db_path
 
@@ -51,6 +52,16 @@ def create_app(runs_dir: Path, db_path: Path) -> Flask:
         return None
 
     app.register_blueprint(review_bp, url_prefix="/api")
+
+    if ui_dir is not None:
+        @app.get("/")
+        def serve_index() -> Response:
+            return send_from_directory(ui_dir, "index.html")
+
+        @app.get("/assets/<path:filename>")
+        def serve_asset(filename: str) -> Response:
+            return send_from_directory(ui_dir / "assets", filename)
+
     return app
 
 

@@ -94,3 +94,15 @@ def test_output_file_escaping_the_runs_dir_is_refused(tmp_path: Path) -> None:
     response = test_client.get("/api/checks/1/output")
     assert response.status_code == 404
     assert "nope" not in response.get_data(as_text=True)
+
+
+def test_built_ui_is_served_and_assets_cannot_escape(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<div id=root></div>", encoding="utf-8")
+    (dist / "assets" / "a.js").write_text("1", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+    ui_client = create_app(tmp_path / "runs", tmp_path / "reviews.db", dist).test_client()
+    assert "root" in ui_client.get("/").get_data(as_text=True)
+    assert ui_client.get("/assets/a.js").status_code == 200
+    assert ui_client.get("/assets/../../secret.txt").status_code == 404

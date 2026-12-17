@@ -6,7 +6,7 @@
 #
 # Licensing inquiries: license@zombietech.biz
 # =============================================================================
-"""Serve the review GUI API (and the built UI, once ui/dist exists) on loopback only.
+"""Serve the review GUI API (and the built UI; run `npm run build` in ui/ first) on loopback only.
 
     uv run python review_gui.py
 """
@@ -21,7 +21,7 @@ PORT = 5055
 
 
 def main() -> None:
-    app = create_app(TOOL_DIR / "runs", TOOL_DIR / "reviews.db")
+    app = create_app(TOOL_DIR / "runs", TOOL_DIR / "reviews.db", TOOL_DIR / "ui" / "dist")
     app.run(host=HOST, port=PORT)
 
 

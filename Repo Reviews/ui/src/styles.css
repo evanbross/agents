@@ -1,0 +1,52 @@
+/*!
+ * Copyright (c) 2026 ZombieTech LLC. All rights reserved.
+ *
+ * SPDX-License-Identifier: PolyForm-Strict-1.0.0
+ * See LICENSE in the project root for the full terms.
+ *
+ * Licensing inquiries: license@zombietech.biz
+ */
+:root {
+  --bg: #14161a; --panel: #1c1f26; --line: #2c313b; --text: #e6e8ec; --muted: #8b93a1;
+  --high: #e5534b; --medium: #d29922; --low: #58a6ff; --ok: #3fb950; --accent: #7c8cf8;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+.topbar { display: flex; align-items: center; gap: 16px; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+.topbar h1 { font-size: 16px; margin: 0; flex: 0 0 auto; }
+.topbar nav { display: flex; gap: 6px; flex: 1; }
+.tab.active { border-color: var(--accent); }
+.ghost { background: none; }
+main { padding: 20px; max-width: 1200px; margin: 0 auto; }
+.muted { color: var(--muted); }
+.error { color: var(--high); }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+.chip { display: flex; gap: 4px; align-items: center; }
+select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.issue-list, .checks, aside ul { list-style: none; margin: 0; padding: 0; }
+.issue { border: 1px solid var(--line); border-left-width: 4px; border-radius: 6px; margin-bottom: 8px; background: var(--panel); }
+.issue.sev-high { border-left-color: var(--high); } .issue.sev-medium { border-left-color: var(--medium); } .issue.sev-low { border-left-color: var(--low); }
+.issue-head, .check-head { display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; border: 0; background: none; padding: 10px 12px; }
+.issue-title { flex: 1; }
+.issue-where { font-size: 12px; }
+.issue-body { padding: 0 14px 12px; border-top: 1px solid var(--line); }
+.issue-body h4 { margin: 12px 0 2px; font-size: 12px; text-transform: uppercase; color: var(--muted); }
+.issue-body p { margin: 0; }
+.actions { display: flex; gap: 8px; margin-top: 12px; }
+.badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); text-transform: uppercase; white-space: nowrap; }
+.badge.sev-high { color: var(--high); } .badge.sev-medium { color: var(--medium); } .badge.sev-low { color: var(--low); }
+.badge.verdict-confirmed, .badge.ok { color: var(--ok); } .badge.bad { color: var(--high); } .badge.verdict-unclear { color: var(--medium); }
+.badge.verdict-false_positive { color: var(--muted); }
+.runs { display: grid; grid-template-columns: 240px 1fr; gap: 20px; }
+.run { display: flex; flex-direction: column; width: 100%; text-align: left; margin-bottom: 6px; }
+.run.active { border-color: var(--accent); }
+.repo-run { border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; margin-bottom: 16px; background: var(--panel); }
+.repo-run h3 { margin: 0 0 8px; }
+.output { white-space: pre-wrap; overflow-x: auto; background: var(--bg); border-radius: 6px; padding: 10px; font: 12px/1.5 ui-monospace, monospace; max-height: 420px; overflow-y: auto; }
+.summary { margin-top: 12px; }
+.summary h1, .summary h2 { font-size: 15px; margin: 12px 0 4px; }
+.summary p, .summary ul, .summary ol { margin: 4px 0; }
