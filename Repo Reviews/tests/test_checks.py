@@ -9,10 +9,14 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 from repo_reviews.checks import (
     copy_untracked_files,
     detect_checks,
     failed_prerequisites,
+    link_sibling_dirs,
+    remove_links,
     run_checks,
 )
 from repo_reviews.config import CommandSpec, ProjectConfig
@@ -63,3 +67,39 @@ def test_detect_checks_prefers_pytest(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
     assert detect_checks(tmp_path)[0].name == "pytest"
     assert detect_checks(tmp_path / "empty") == []
+
+
+def test_a_sibling_dir_is_linked_beside_the_worktree_and_removing_the_link_spares_the_real_folder(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"
+    (projects / "infra" / "zt-common").mkdir(parents=True)
+    (projects / "infra" / "zt-common" / "pyproject.toml").write_text("[project]", encoding="utf-8")
+    repo = projects / "app"
+    repo.mkdir()
+    worktree = tmp_path / "work" / "wt"
+    worktree.mkdir(parents=True)
+
+    links = link_sibling_dirs(repo, worktree, ["infra"])
+
+    assert [link.name for link in links] == ["infra"]
+    # What the project's "../infra/zt-common" relative dependency needs to resolve:
+    assert (worktree / ".." / "infra" / "zt-common" / "pyproject.toml").read_text(encoding="utf-8") == "[project]"
+    assert link_sibling_dirs(repo, worktree, ["infra"]) == []  # already there: left alone
+
+    remove_links(links)
+
+    assert not (tmp_path / "work" / "infra").exists()
+    assert (projects / "infra" / "zt-common" / "pyproject.toml").exists()  # the real folder is untouched
+
+
+def test_a_missing_sibling_dir_is_skipped_with_a_warning(tmp_path: Path) -> None:
+    repo = tmp_path / "projects" / "app"
+    repo.mkdir(parents=True)
+    worktree = tmp_path / "work" / "wt"
+    worktree.mkdir(parents=True)
+    assert link_sibling_dirs(repo, worktree, ["nope"]) == []
+
+
+@pytest.mark.parametrize("bad", ["../infra", "a/b", "..", "."])
+def test_sibling_dirs_must_be_plain_folder_names(bad: str) -> None:
+    with pytest.raises(ValueError, match="plain folder names"):
+        ProjectConfig(sibling_dirs=[bad])

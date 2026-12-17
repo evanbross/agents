@@ -12,7 +12,7 @@
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 PROJECT_CONFIG_NAME = ".repo-review.toml"
 
@@ -36,6 +36,15 @@ class ProjectConfig(BaseModel):
     prerequisites: list[CommandSpec] = []  # e.g. "is Postgres up"; failure skips the checks
     checks: list[CommandSpec] = []  # empty: auto-detect pytest / npm test
     copy_files: list[str] = []  # untracked files the checks need (e.g. ".env")
+    sibling_dirs: list[str] = []  # folders beside the repo it reaches by relative path (e.g. "infra" for ../infra)
+
+    @field_validator("sibling_dirs")
+    @classmethod
+    def _plain_folder_names(cls, names: list[str]) -> list[str]:
+        for name in names:
+            if not name or name in (".", "..") or Path(name).name != name:
+                raise ValueError(f"sibling_dirs entries must be plain folder names, not {name!r}")
+        return names
 
 
 class ReposFile(BaseModel):

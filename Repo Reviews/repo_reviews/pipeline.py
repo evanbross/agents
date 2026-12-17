@@ -22,6 +22,8 @@ from repo_reviews.checks import (
     copy_untracked_files,
     detect_checks,
     failed_prerequisites,
+    link_sibling_dirs,
+    remove_links,
     run_checks,
 )
 from repo_reviews.config import ConfigError, ProjectConfig, load_project_config
@@ -60,11 +62,14 @@ def review_repo(repo_dir: Path, run_dir: Path, state_dir: Path, incremental: boo
     with tempfile.TemporaryDirectory(prefix=f"review_{name}_") as tmp_dir:
         worktree = Path(tmp_dir) / "wt"
         run(["git", "worktree", "add", "--detach", str(worktree), head_sha], cwd=repo_dir)
+        links: list[Path] = []
         try:
+            links = link_sibling_dirs(repo_dir, worktree, config.sibling_dirs)
             summary_path = _review_in_worktree(
                 repo_dir, worktree, repo_run_dir, config, head_sha, scope_prompt
             )
         finally:
+            remove_links(links)  # before the temp dir is deleted, so cleanup can't follow a link
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo_dir, check=False)
 
     _write_watermark(state_path, head_sha)

@@ -23,7 +23,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from repo_reviews.checks import copy_untracked_files, run_checks
+from repo_reviews.checks import copy_untracked_files, link_sibling_dirs, run_checks
 from repo_reviews.config import load_project_config
 from repo_reviews.pipeline import default_branch
 from repo_reviews.shell import resolve_executable, run
@@ -142,6 +142,7 @@ class Resolver:
             run(["git", "worktree", "add", "-b", branch, str(worktree), base_sha], cwd=repo_dir)
             config = load_project_config(repo_dir)
             copy_untracked_files(repo_dir, worktree, config.copy_files)
+            link_sibling_dirs(repo_dir, worktree, config.sibling_dirs)  # shared by later resolutions, so kept
             task_dir = self._resolutions_dir / str(resolution_id)
             task_dir.mkdir(parents=True, exist_ok=True)
             prompt = build_prompt(issue, [" ".join(check.command) for check in config.checks])

@@ -9,8 +9,10 @@
 """Deterministic checks (tests, linters): plain subprocesses, never an LLM."""
 
 import logging
+import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -31,6 +33,39 @@ def copy_untracked_files(source_repo: Path, worktree: Path, relative_paths: list
         destination = worktree / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+
+
+# ai: claude-sonnet-5-5 | 2026-12-17
+def link_sibling_dirs(source_repo: Path, worktree: Path, names: list[str]) -> list[Path]:
+    """Make each folder that lives beside *source_repo* also appear beside *worktree*, so a
+    relative path dependency (JobHuntAssistant's ../infra/zt-common) still resolves. Returns the
+    links this call created; one that already existed is left alone and not returned."""
+    created: list[Path] = []
+    for name in names:
+        target = source_repo.parent / name
+        link = worktree.parent / name
+        if not target.is_dir():
+            log.warning("sibling_dirs entry %s not found beside %s; skipping.", name, source_repo)
+            continue
+        if link.exists() or link.is_symlink():
+            continue
+        if sys.platform == "win32":  # a junction needs no admin rights, unlike a symlink
+            run(["cmd", "/c", "mklink", "/J", str(link), str(target)], cwd=link.parent)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+        created.append(link)
+    return created
+
+
+# ai: claude-sonnet-5-5 | 2026-12-17
+def remove_links(links: list[Path]) -> None:
+    """Remove links made by link_sibling_dirs without touching what they point at. Never a
+    recursive delete: rmtree on a junction can follow it into the real folder."""
+    for link in links:
+        if sys.platform == "win32":
+            os.rmdir(link)  # removes the junction itself, never its contents
+        else:
+            link.unlink()
 
 
 def detect_checks(worktree: Path) -> list[CommandSpec]:
