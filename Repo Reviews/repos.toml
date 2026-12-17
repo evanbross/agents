@@ -1,0 +1,3 @@
+# Directory names, relative to the folder that holds all projects (F:\Evan-F\Projects).
+# Each project may add a .repo-review.toml at its root; without one, defaults apply.
+repos = ["JobHuntAssistant", "CostcoPrices", "Dev-Standards", "infra"]

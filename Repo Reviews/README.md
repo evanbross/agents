@@ -1,45 +1,42 @@
 # Repo Reviews
 
-Nightly agentic code review for a set of local repos. For each configured repo, it:
+Nightly, verify-only agentic review for a set of local repos. Nothing is pushed and no
+project file is modified; fixing is a separate, deliberate action. For each repo in
+`repos.toml` it:
 
-1. Fetches `origin` and diffs the base branch against the last reviewed commit (recorded
-   in `.agent-audit/state.json`, tracked inside each project repo).
-2. Runs a **Codex** critic agent (read-only) over that diff to find real bugs, security
-   flaws, race conditions, or edge cases.
-3. If findings come back, runs a **Claude** triage/fix agent in an isolated git worktree
-   to verify each finding, discard false positives, and fix legitimate bugs.
-4. Records the run (findings + summary) under `.agent-audit/reviews/` and advances the
-   watermark by pushing directly to the base branch.
-5. If code changed, runs the repo's detected test command (pytest or `npm test`) as a
-   deterministic gate, then pushes a fix branch and opens a GitLab MR via `glab`.
-6. Fast-forwards your local checkout to match, as long as it's on the base branch with a
-   clean working tree — so the audit files show up there too, not just on the remote.
+1. Fetches `origin` and checks out the base branch into a throwaway worktree.
+2. Runs the repo's **prerequisites** (e.g. "is the database up"); if one fails, the checks
+   are skipped and the report says why.
+3. Runs every configured **check** (tests, linters) as plain subprocesses, all of them even
+   when one fails, saving each one's output.
+4. Runs a **Codex** critic (read-only) over the whole project, or just new commits with
+   `--incremental`.
+5. Runs a **Claude** triage agent (read-only) that marks each finding `confirmed`,
+   `false_positive` or `unclear`, with evidence and a suggested fix.
+6. Runs a **Claude** digest agent that writes the morning briefing.
+
+Results land in `runs/<timestamp>/SUMMARY.md` (all repos) and `runs/<timestamp>/<repo>/`
+(`SUMMARY.md`, `run.json`, `checks/*.txt`). Watermarks for `--incremental` live in `state/`.
 
 ## Configuration
 
-Edit `REPO_BRANCHES` in `repo_review.py`: maps each repo's directory name (resolved
-relative to `SCAN_BASE`, two levels up from this script) to its base branch.
+`repos.toml` lists the repo directory names. Each project may add a `.repo-review.toml` at its
+root (see JobHuntAssistant's for an example) with `base_branch`, `prerequisites`, `checks`
+and `copy_files`. Without one, the base branch comes from `origin/HEAD` and the check is
+auto-detected (pytest or `npm test`).
 
 ## Requirements
 
-- `git`, with push access to each repo's base branch (or MR creation permission if the
-  branch is protected)
+- `git` with read access to each repo's `origin`
 - `codex` CLI on `PATH`
 - `claude` CLI on `PATH`
-- `glab` CLI on `PATH`, authenticated against the relevant GitLab instance
 
 ## Running
 
 ```
-python repo_review.py
+uv run python repo_review.py                # whole project
+uv run python repo_review.py --incremental  # commits since the last run
 ```
 
 Logs go to `logs/<timestamp>.log` (console shows INFO+, the file captures DEBUG+,
 including every subprocess command run).
-
-## Audit trail
-
-Each repo gets its own `.agent-audit/` directory, committed alongside the code:
-
-- `.agent-audit/state.json` — watermark (`last_reviewed_sha`) for incremental reviews
-- `.agent-audit/reviews/<timestamp>_<sha>.json` — findings and summary for that run
