@@ -61,6 +61,8 @@ export type ResolutionState =
   | "queued"
   | "running"
   | "checking"
+  | "awaiting_approval"
+  | "rejected"
   | "ready_for_review"
   | "no_changes"
   | "failed"

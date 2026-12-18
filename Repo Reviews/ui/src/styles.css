@@ -54,3 +54,4 @@ select { background: var(--panel); color: var(--text); border: 1px solid var(--l
 .resolution-latest { margin-top: 8px; }
 .resolution-latest details { margin-top: 8px; }
 .resolution code { font-size: 12px; }
+.badge.warn { color: var(--medium); }

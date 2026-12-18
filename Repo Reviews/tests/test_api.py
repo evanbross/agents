@@ -122,6 +122,14 @@ class _StubResolver(Resolver):
             raise self._outcome
         return self._outcome
 
+    def approve(self, resolution_id: int) -> None:
+        if isinstance(self._outcome, ResolveError):
+            raise self._outcome
+
+    def reject(self, resolution_id: int) -> None:
+        if isinstance(self._outcome, ResolveError):
+            raise self._outcome
+
 
 def _client_with_resolver(tmp_path: Path, client_fixture: FlaskClient, outcome: ResolveError | int) -> FlaskClient:
     client_fixture.get("/api/runs")  # ingest the fixture run so issue 1 exists
@@ -178,3 +186,21 @@ def test_a_dns_rebinding_host_is_refused_even_when_its_origin_matches(client: Fl
     assert client.get("/api/runs", headers={"Host": host}).status_code == 421
     write = client.post("/api/issues/1/resolve", json={"mode": "agent"}, headers={"Host": host, "Origin": f"http://{host}"})
     assert write.status_code == 421
+
+
+def test_approve_and_reject_succeed_and_map_errors(client: FlaskClient, tmp_path: Path) -> None:
+    ok = _client_with_resolver(tmp_path, client, 7)
+    assert ok.post("/api/resolutions/7/approve").get_json() == {"id": 7, "state": "checking"}
+    assert ok.post("/api/resolutions/7/reject").get_json() == {"id": 7, "state": "rejected"}
+
+    stale = _client_with_resolver(tmp_path, client, ResolveError("This resolution is not waiting for approval"))
+    assert stale.post("/api/resolutions/7/approve").status_code == 409
+    missing = _client_with_resolver(tmp_path, client, ResolveError("Resolution not found"))
+    assert missing.post("/api/resolutions/7/reject").status_code == 404
+
+
+def test_approving_is_a_write_so_it_is_origin_and_host_guarded(client: FlaskClient, tmp_path: Path) -> None:
+    ok = _client_with_resolver(tmp_path, client, 7)
+    assert ok.post("/api/resolutions/7/approve", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert ok.post("/api/resolutions/7/approve", headers={"Host": "evil.example"}).status_code == 421
+    assert client.post("/api/resolutions/7/approve").status_code == 501  # no resolver on this server

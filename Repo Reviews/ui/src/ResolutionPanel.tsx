@@ -7,8 +7,8 @@
  * Licensing inquiries: license@zombietech.biz
  */
 import { useEffect, useRef, useState } from "react";
-import { cancelResolution, fetchText, startResolution, useFetch } from "./api";
-import { describeEvent, isActive, STATE_LABELS } from "./resolutions";
+import { cancelResolution, decideResolution, fetchText, startResolution, useFetch } from "./api";
+import { blocksNewResolve, describeEvent, isActive, STATE_LABELS } from "./resolutions";
 import type { Resolution, ResolutionMode, TranscriptPage } from "./types";
 
 const POLL_MS = 2000;
@@ -31,6 +31,7 @@ export function ResolutionPanel({ issueId, onChanged }: Props) {
   const { data, error } = useFetch<Resolution[]>(`/api/issues/${issueId}/resolutions`, reloadKey);
   const latest = data?.[0] ?? null;
   const active = latest !== null && isActive(latest.state);
+  const blocked = latest !== null && blocksNewResolve(latest.state);
   const wasActive = useRef(false);
 
   useEffect(() => {
@@ -74,10 +75,10 @@ export function ResolutionPanel({ issueId, onChanged }: Props) {
     <div className="resolution">
       <h4>Resolve</h4>
       <div className="actions">
-        <button disabled={starting || active} onClick={() => void start("agent")}>
+        <button disabled={starting || blocked} onClick={() => void start("agent")}>
           Resolve with agent
         </button>
-        <button className="ghost" disabled={starting || active} onClick={() => void start("interactive")}>
+        <button className="ghost" disabled={starting || blocked} onClick={() => void start("interactive")}>
           Open in Claude Code
         </button>
         {active && latest && (
@@ -91,14 +92,32 @@ export function ResolutionPanel({ issueId, onChanged }: Props) {
       </p>
       {message && <p className="error">{message}</p>}
       {error && <p className="error">Could not load resolutions: {error}</p>}
-      {latest && <LatestResolution key={latest.id} resolution={latest} reloadKey={reloadKey} />}
+      {latest && (
+        <LatestResolution
+          key={latest.id}
+          resolution={latest}
+          reloadKey={reloadKey}
+          onDecided={() => {
+            setReloadKey((key) => key + 1);
+            onChanged();
+          }}
+        />
+      )}
     </div>
   );
 }
 
-function LatestResolution({ resolution, reloadKey }: { resolution: Resolution; reloadKey: number }) {
+interface LatestProps {
+  resolution: Resolution;
+  reloadKey: number;
+  onDecided: () => void;
+}
+
+function LatestResolution({ resolution, reloadKey, onDecided }: LatestProps) {
   const [diff, setDiff] = useState<string | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
+  const [deciding, setDeciding] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
   const transcriptUrl = resolution.mode === "agent" ? `/api/resolutions/${resolution.id}/transcript?after=0` : null;
   const transcript = useFetch<TranscriptPage>(transcriptUrl, reloadKey);
   const lines = (transcript.data?.events ?? []).map(describeEvent).filter((line): line is string => line !== null);
@@ -112,11 +131,25 @@ function LatestResolution({ resolution, reloadKey }: { resolution: Resolution; r
     }
   }
 
+  async function decide(decision: "approve" | "reject") {
+    if (deciding) return;
+    setDeciding(true);
+    setDecisionError(null);
+    try {
+      await decideResolution(resolution.id, decision);
+      onDecided();
+    } catch (err: unknown) {
+      setDecisionError(errorText(decision === "approve" ? "Could not approve" : "Could not reject", err));
+    } finally {
+      setDeciding(false);
+    }
+  }
+
   const failedChecks = resolution.checks.filter((check) => !check.passed);
   return (
     <div className="resolution-latest">
       <p>
-        <span className={`badge ${resolution.state === "failed" ? "bad" : resolution.state === "ready_for_review" ? "ok" : ""}`}>
+        <span className={`badge ${resolution.state === "failed" ? "bad" : resolution.state === "ready_for_review" ? "ok" : resolution.state === "awaiting_approval" ? "warn" : ""}`}>
           {STATE_LABELS[resolution.state]}
         </span>{" "}
         <code>{resolution.branch}</code>
@@ -124,6 +157,29 @@ function LatestResolution({ resolution, reloadKey }: { resolution: Resolution; r
       {resolution.error && <p className="error">{resolution.error}</p>}
       {resolution.state === "opened" && (
         <p className="muted">A Claude Code console opened in {resolution.worktree}. Finish there; merging is up to you.</p>
+      )}
+      {resolution.state === "awaiting_approval" && (
+        <>
+          <p>
+            The agent's change is committed on <code>{resolution.branch}</code>. <strong>Nothing has been run yet.</strong>{" "}
+            Approving runs the project's checks, which execute this code with the project's <code>.env</code> and network
+            access, so read the diff first.
+          </p>
+          <div className="actions">
+            <button className="ghost" onClick={() => void showDiff()}>
+              Show diff
+            </button>
+            <button disabled={deciding} onClick={() => void decide("approve")}>
+              Approve and run checks
+            </button>
+            <button className="ghost" disabled={deciding} onClick={() => void decide("reject")}>
+              Reject
+            </button>
+          </div>
+          {decisionError && <p className="error">{decisionError}</p>}
+          {diffError && <p className="error">{diffError}</p>}
+          {diff !== null && <pre className="output">{diff}</pre>}
+        </>
       )}
       {resolution.state === "ready_for_review" && (
         <>

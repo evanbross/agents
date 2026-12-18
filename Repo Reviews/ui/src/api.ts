@@ -47,6 +47,11 @@ export async function cancelResolution(resolutionId: number): Promise<void> {
   if (!res.ok) throw new Error(await readError(res));
 }
 
+export async function decideResolution(resolutionId: number, decision: "approve" | "reject"): Promise<void> {
+  const res = await fetch(`/api/resolutions/${resolutionId}/${decision}`, { method: "POST" });
+  if (!res.ok) throw new Error(await readError(res));
+}
+
 export interface FetchState<T> {
   data: T | null;
   error: string | null;

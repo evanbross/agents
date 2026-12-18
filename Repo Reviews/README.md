@@ -75,3 +75,11 @@ loopback because the UI can start agents; Caddy reaches it through `host.docker.
 
 Requests are accepted only for the hostnames in `repo_reviews/network.py`. Any other `Host` gets a
 421, which is what stops a DNS-rebinding page from driving the API through your browser.
+
+### Resolve: the approval step
+
+"Resolve with agent" commits the agent's change on its own branch and then **stops** (state "Waiting
+for your approval"). Nothing runs until you click "Approve and run checks": the project's checks
+execute the code the agent wrote, with the project's `.env` and network access, so you read the diff
+first. "Reject" returns the issue to Open and leaves the branch and worktree for you to inspect or
+delete. A pending approval counts as the issue's one live attempt and survives a server restart.

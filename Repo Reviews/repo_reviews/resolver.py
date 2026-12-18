@@ -79,7 +79,8 @@ def build_prompt(issue: sqlite3.Row, check_commands: list[str]) -> str:
         "- Make the smallest change that fixes it, and add or update a test that fails without the fix.\n"
         "- Follow the project's own CLAUDE.md / AGENTS.md and its coding standards.\n"
         "- Do not touch unrelated files. Do not try to commit or push; the tool commits your changes afterwards.\n"
-        "- You cannot run commands. After you finish, the tool commits your change and runs these checks:\n"
+        "- You cannot run commands. After you finish, the tool commits your change; once the user has\n"
+        "  reviewed it and approved, it runs these checks:\n"
         f"{checks}\n"
         "  so write the change and the test carefully enough that they will pass.\n"
         "Finish with a short summary of what you changed and why."
@@ -151,12 +152,55 @@ class Resolver:
                 self._open_terminal(resolution_id, worktree, task_dir / "task.md", task_dir)
             else:
                 threading.Thread(
-                    target=self._run_agent, args=(resolution_id, repo_dir, worktree, prompt), daemon=True
+                    target=self._run_agent, args=(resolution_id, worktree, prompt), daemon=True
                 ).start()
         except (subprocess.CalledProcessError, OSError, NotImplementedError) as exc:
             self._finish(resolution_id, ResolutionState.FAILED, error=f"Could not start: {exc}")
             raise ResolveError(f"Could not start the resolution: {type(exc).__name__}") from exc
         return resolution_id
+
+    def approve(self, resolution_id: int) -> None:
+        """You have read the diff: run the project's checks on the committed change."""
+        with self._store() as store:
+            resolution = store.get_resolution(resolution_id)
+            if resolution is None:
+                raise ResolveError("Resolution not found")
+            if not store.transition_resolution(
+                resolution_id, ResolutionState.AWAITING_APPROVAL, ResolutionState.CHECKING
+            ):
+                raise ResolveError("This resolution is not waiting for approval")
+            issue = store.get_issue(int(resolution["rsl_iss_id"]))
+        if issue is None:
+            self._finish(resolution_id, ResolutionState.FAILED, error="The issue no longer exists")
+            raise ResolveError("The issue for this resolution no longer exists")
+        repo_dir = self._scan_base / str(issue["iss_repo"])
+        threading.Thread(
+            target=self._run_checks, args=(resolution_id, repo_dir, Path(str(resolution["rsl_worktree"]))), daemon=True
+        ).start()
+
+    def reject(self, resolution_id: int) -> None:
+        """You read the diff and don't want it: the issue goes back to open. The branch and
+        worktree are left for you to inspect or delete."""
+        with self._store() as store:
+            if store.get_resolution(resolution_id) is None:
+                raise ResolveError("Resolution not found")
+            if not store.transition_resolution(
+                resolution_id, ResolutionState.AWAITING_APPROVAL, ResolutionState.REJECTED
+            ):
+                raise ResolveError("This resolution is not waiting for approval")
+        self._finish(resolution_id, ResolutionState.REJECTED)
+
+    # ai: claude-sonnet-5-5 | 2026-12-17
+    def _run_checks(self, resolution_id: int, repo_dir: Path, worktree: Path) -> None:
+        """Background worker for an approved resolution; same boundary rule as _run_agent."""
+        try:
+            config = load_project_config(repo_dir)
+            results = run_checks(config.checks, worktree, self._resolutions_dir / str(resolution_id) / "checks")
+            checks_json = json.dumps([{**asdict(r), "passed": r.passed} for r in results])
+            self._finish(resolution_id, ResolutionState.READY_FOR_REVIEW, checks_json=checks_json)
+        except Exception as exc:
+            log.exception("Checks for resolution %d failed to run.", resolution_id)
+            self._finish(resolution_id, ResolutionState.FAILED, error=f"{type(exc).__name__}: {exc}")
 
     def cancel(self, resolution_id: int) -> bool:
         with self._lock:
@@ -217,29 +261,35 @@ class Resolver:
 
     def _finish(
         self, resolution_id: int, state: ResolutionState, error: str = "", commit_sha: str | None = None,
-        model: str = "", checks_json: str = "[]",
+        model: str | None = None, checks_json: str | None = None,
     ) -> None:
+        """Record a terminal state. Fields not passed are left as they are, so a failure after the
+        commit keeps its commit sha and model."""
+        fields: dict[str, str | None] = {"rsl_state": state.value, "rsl_error": error, "rsl_finished_at": _now()}
+        if commit_sha is not None:
+            fields["rsl_commit_sha"] = commit_sha
+        if model is not None:
+            fields["rsl_model"] = model
+        if checks_json is not None:
+            fields["rsl_checks_json"] = checks_json
         with self._store() as store:
-            store.update_resolution(
-                resolution_id, rsl_state=state.value, rsl_error=error, rsl_commit_sha=commit_sha,
-                rsl_model=model, rsl_checks_json=checks_json, rsl_finished_at=_now(),
-            )
+            store.update_resolution(resolution_id, **fields)
             resolution = store.get_resolution(resolution_id)
             issue = store.get_issue(int(resolution["rsl_iss_id"])) if resolution else None
-            # A resolution that produced nothing hands the issue back; one that produced a
-            # commit leaves it in progress until you review and merge it.
+            # An attempt that produced nothing usable hands the issue back; one whose checks ran
+            # leaves it in progress until you review and merge it.
             if issue and issue["iss_status"] == IssueStatus.IN_PROGRESS and state in (
-                ResolutionState.FAILED, ResolutionState.NO_CHANGES, ResolutionState.CANCELLED
+                ResolutionState.FAILED, ResolutionState.NO_CHANGES, ResolutionState.CANCELLED,
+                ResolutionState.REJECTED,
             ):
                 store.set_issue_status(int(issue["iss_id"]), IssueStatus.OPEN)
 
     # ai: claude-sonnet-5-5 | 2026-12-17
-    def _run_agent(self, resolution_id: int, repo_dir: Path, worktree: Path, prompt: str) -> None:
+    def _run_agent(self, resolution_id: int, worktree: Path, prompt: str) -> None:
         """Background worker: the outermost boundary, so any failure is recorded, not lost."""
         try:
             with self._store() as store:
                 store.update_resolution(resolution_id, rsl_state=ResolutionState.RUNNING.value)
-            config = load_project_config(repo_dir)
             model = self._stream_agent(resolution_id, worktree, prompt)
             with self._lock:
                 cancelled = resolution_id in self._cancelled
@@ -252,18 +302,18 @@ class Resolver:
                 return
 
             with self._store() as store:
-                store.update_resolution(resolution_id, rsl_state=ResolutionState.CHECKING.value)
                 resolution = store.get_resolution(resolution_id)
                 issue = store.get_issue(int(resolution["rsl_iss_id"])) if resolution else None
             if issue is None:
                 raise ResolveError("The issue for this resolution no longer exists")
             commit_sha = self._commit(worktree, issue, model)
-            results = run_checks(
-                config.checks, worktree, self._resolutions_dir / str(resolution_id) / "checks"
-            )
-            checks_json = json.dumps([{**asdict(r), "passed": r.passed} for r in results])
-            self._finish(resolution_id, ResolutionState.READY_FOR_REVIEW, commit_sha=commit_sha,
-                         model=model, checks_json=checks_json)
+            # Stop here. The checks execute the code the agent just wrote (with the project's .env
+            # and network access), so they wait for you to read the diff and approve.
+            with self._store() as store:
+                store.update_resolution(
+                    resolution_id, rsl_state=ResolutionState.AWAITING_APPROVAL.value,
+                    rsl_commit_sha=commit_sha, rsl_model=model,
+                )
         except Exception as exc:
             log.exception("Resolution %d failed.", resolution_id)
             self._finish(resolution_id, ResolutionState.FAILED, error=f"{type(exc).__name__}: {exc}")

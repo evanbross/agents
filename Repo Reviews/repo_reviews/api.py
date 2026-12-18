@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
 from flask import (
     Blueprint,
@@ -247,6 +248,30 @@ def get_resolution_diff(resolution_id: int) -> tuple[Response, int] | Response:
     if diff is None:
         return jsonify({"error": "No committed change to show yet"}), 404
     return Response(diff, mimetype="text/plain")
+
+
+def _decide_resolution(resolution_id: int, action: Literal["approve", "reject"]) -> tuple[Response, int] | Response:
+    resolver = _resolver()
+    if resolver is None:
+        return jsonify({"error": "Resolving is not enabled on this server"}), 501
+    try:
+        if action == "approve":
+            resolver.approve(resolution_id)
+        else:
+            resolver.reject(resolution_id)
+    except ResolveError as exc:
+        return jsonify({"error": str(exc)}), 404 if str(exc) == "Resolution not found" else 409
+    return jsonify({"id": resolution_id, "state": "checking" if action == "approve" else "rejected"})
+
+
+@review_bp.post("/resolutions/<int:resolution_id>/approve")
+def approve_resolution(resolution_id: int) -> tuple[Response, int] | Response:
+    return _decide_resolution(resolution_id, "approve")
+
+
+@review_bp.post("/resolutions/<int:resolution_id>/reject")
+def reject_resolution(resolution_id: int) -> tuple[Response, int] | Response:
+    return _decide_resolution(resolution_id, "reject")
 
 
 @review_bp.post("/resolutions/<int:resolution_id>/cancel")

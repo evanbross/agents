@@ -101,3 +101,21 @@ def test_run_with_no_checks_counts_zero_failures(tmp_path: Path, conn: sqlite3.C
 def test_fingerprint_ignores_case_and_whitespace_but_not_file() -> None:
     assert fingerprint("a.py", "Bad  thing") == fingerprint("a.py", " bad thing ")
     assert fingerprint("a.py", "bad thing") != fingerprint("b.py", "bad thing")
+
+
+def test_a_database_made_by_the_first_version_gets_the_wider_active_index(tmp_path: Path) -> None:
+    """The first version's unique index covered queued/running/checking only. IF NOT EXISTS would
+    have kept it, silently letting a second Resolve start while one awaited approval."""
+    db_path = tmp_path / "old.db"
+    old = sqlite3.connect(db_path)
+    old.executescript(
+        "CREATE TABLE resolutions (rsl_id INTEGER PRIMARY KEY, rsl_iss_id INTEGER, rsl_state TEXT);"
+        "CREATE UNIQUE INDEX resolutions_one_active_per_issue ON resolutions (rsl_iss_id)"
+        " WHERE rsl_state IN ('queued', 'running', 'checking');"
+    )
+    old.close()
+
+    conn = connect(db_path)
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'resolutions_one_active_per_issue'").fetchone()[0]
+    conn.close()
+    assert "awaiting_approval" in sql

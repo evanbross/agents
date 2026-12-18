@@ -28,7 +28,7 @@ from repo_reviews.shell import resolve_executable
 from repo_reviews.store import ResolutionMode, ResolutionState, ReviewStore, connect
 
 RUN_ID = "20261217_010000"
-TERMINAL = {"ready_for_review", "no_changes", "failed", "cancelled", "opened"}
+SETTLED = {"awaiting_approval", "ready_for_review", "rejected", "no_changes", "failed", "cancelled", "opened"}
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -49,7 +49,8 @@ class Fixture:
         _git(self.base, "clone", "-q", str(origin), "demo")
         (self.repo / "m.py").write_text("def avg(xs):\n    return sum(xs) / len(xs)\n", encoding="utf-8")
         (self.repo / ".repo-review.toml").write_text(
-            f'base_branch = "main"\n[[checks]]\nname = "ok"\ncommand = ["{Path(sys.executable).as_posix()}", "-c", "print(1)"]\n',
+            f'base_branch = "main"\n[[checks]]\nname = "ok"\n'
+            f'command = ["{Path(sys.executable).as_posix()}", "-c", "open(\'ran.txt\', \'w\').write(\'x\')"]\n',
             encoding="utf-8",
         )
         _git(self.repo, "checkout", "-q", "-b", "main")
@@ -83,16 +84,24 @@ class Fixture:
         assert issue is not None
         return str(issue["iss_status"])
 
-    def wait_for_terminal(self, resolution_id: int) -> str:
+    def wait_for(self, resolution_id: int, *states: str) -> str:
+        wanted = set(states) or SETTLED
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             conn = connect(self.db_path)
             row = ReviewStore(conn).get_resolution(resolution_id)
             conn.close()
-            if row is not None and row["rsl_state"] in TERMINAL:
+            if row is not None and row["rsl_state"] in wanted:
                 return str(row["rsl_state"])
             time.sleep(0.05)
-        raise AssertionError("resolution never finished")
+        raise AssertionError(f"resolution never reached {sorted(wanted)}")
+
+    def worktree_of(self, resolution_id: int) -> Path:
+        conn = connect(self.db_path)
+        row = ReviewStore(conn).get_resolution(resolution_id)
+        conn.close()
+        assert row is not None
+        return Path(str(row["rsl_worktree"]))
 
 
 @pytest.fixture
@@ -112,33 +121,86 @@ def _fake_agent(edit: bool, fail: bool = False):
     return fake
 
 
-def test_agent_resolution_commits_on_an_evan_branch_and_records_checks(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_resolution_commits_then_waits_and_runs_nothing_until_approved(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
     resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
 
-    assert fx.wait_for_terminal(resolution_id) == "ready_for_review"
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+    worktree = fx.worktree_of(resolution_id)
     conn = connect(fx.db_path)
-    store = ReviewStore(conn)
-    row = store.get_resolution(resolution_id)
+    row = ReviewStore(conn).get_resolution(resolution_id)
+    conn.close()
+    assert row is not None
+    assert row["rsl_commit_sha"] and row["rsl_checks_json"] == "[]"
+    assert not (worktree / "ran.txt").exists()  # the project's checks have NOT executed the agent's code
+    assert "ValueError" in (fx.resolver.diff(resolution_id) or "")  # the diff is readable before approving
+    assert fx.issue_status() == "in_progress"
+
+    fx.resolver.approve(resolution_id)
+    assert fx.wait_for(resolution_id, "ready_for_review", "failed") == "ready_for_review"
+
+    assert (worktree / "ran.txt").exists()  # now they have
+    conn = connect(fx.db_path)
+    row = ReviewStore(conn).get_resolution(resolution_id)
     conn.close()
     assert row is not None
     assert row["rsl_branch"].startswith("evan-fix-demo-issue-1-")
     assert row["rsl_base_sha"] == fx.head_sha  # started from the commit the issue was reported against
-    assert fx.issue_status() == "in_progress"
+    assert row["rsl_commit_sha"] and row["rsl_model"] == "claude-test-model"  # approving didn't wipe them
     assert [c["passed"] for c in json.loads(row["rsl_checks_json"])] == [True]
     message = _git(fx.repo, "log", "-1", "--format=%B", row["rsl_branch"])
     assert "AI-Model: claude-test-model" in message
     assert "Resolves review issue #1" in message
-    assert "ValueError" in (fx.resolver.diff(resolution_id) or "")
     assert _git(fx.repo, "status", "--porcelain") == ""  # the project's own checkout is untouched
     assert _git(fx.repo, "rev-parse", "main") == fx.head_sha
+
+
+def test_rejecting_reopens_the_issue_and_never_runs_the_checks(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+
+    fx.resolver.reject(resolution_id)
+
+    assert fx.wait_for(resolution_id) == "rejected"
+    assert fx.issue_status() == "open"
+    assert not (fx.worktree_of(resolution_id) / "ran.txt").exists()
+    with pytest.raises(ResolveError, match="not waiting for approval"):
+        fx.resolver.approve(resolution_id)  # a rejected change can't be approved afterwards
+
+
+def test_approving_twice_or_in_the_wrong_state_is_refused(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+
+    fx.resolver.approve(resolution_id)
+    with pytest.raises(ResolveError, match="not waiting for approval"):
+        fx.resolver.approve(resolution_id)  # a double click must not run the checks twice
+    with pytest.raises(ResolveError, match="not waiting for approval"):
+        fx.resolver.reject(resolution_id)
+    with pytest.raises(ResolveError, match="Resolution not found"):
+        fx.resolver.approve(999)
+    fx.wait_for(resolution_id, "ready_for_review", "failed")
+
+
+def test_a_pending_approval_blocks_a_second_resolve_and_survives_a_restart(fx: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+
+    with pytest.raises(ResolveError, match="already has"):
+        fx.resolver.start(1, ResolutionMode.AGENT)
+
+    Resolver(fx.base, tmp_path / "work", tmp_path / "resolutions", fx.db_path)  # a server restart
+    assert fx.wait_for(resolution_id) == "awaiting_approval"  # the committed change is still waiting for you
 
 
 def test_an_agent_that_changes_nothing_hands_the_issue_back(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=False))
     resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
 
-    assert fx.wait_for_terminal(resolution_id) == "no_changes"
+    assert fx.wait_for(resolution_id) == "no_changes"
     assert fx.issue_status() == "open"
 
 
@@ -146,7 +208,7 @@ def test_an_agent_failure_is_recorded_and_reopens_the_issue(fx: Fixture, monkeyp
     monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=False, fail=True))
     resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
 
-    assert fx.wait_for_terminal(resolution_id) == "failed"
+    assert fx.wait_for(resolution_id) == "failed"
     conn = connect(fx.db_path)
     row = ReviewStore(conn).get_resolution(resolution_id)
     conn.close()
@@ -165,7 +227,7 @@ def test_a_second_resolve_while_one_is_active_is_refused(fx: Fixture, monkeypatc
     with pytest.raises(ResolveError, match="already has"):
         fx.resolver.start(1, ResolutionMode.AGENT)
     release.set()
-    fx.wait_for_terminal(first)
+    fx.wait_for(first)
 
 
 def test_interactive_mode_opens_a_terminal_and_does_not_run_an_agent(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,7 +235,7 @@ def test_interactive_mode_opens_a_terminal_and_does_not_run_an_agent(fx: Fixture
     monkeypatch.setattr(Resolver, "_open_terminal", staticmethod(lambda rid, worktree, task, task_dir: opened.append(task)))
     resolution_id = fx.resolver.start(1, ResolutionMode.INTERACTIVE)
 
-    assert fx.wait_for_terminal(resolution_id) == "opened"
+    assert fx.wait_for(resolution_id) == "opened"
     assert "Division by zero" in opened[0].read_text(encoding="utf-8")
 
 

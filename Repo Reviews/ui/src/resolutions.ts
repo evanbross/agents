@@ -12,6 +12,8 @@ export const STATE_LABELS: Record<ResolutionState, string> = {
   queued: "Queued",
   running: "Agent working",
   checking: "Running checks",
+  awaiting_approval: "Waiting for your approval",
+  rejected: "Rejected",
   ready_for_review: "Ready for review",
   no_changes: "No changes made",
   failed: "Failed",
@@ -23,6 +25,12 @@ const ACTIVE_STATES: ResolutionState[] = ["queued", "running", "checking"];
 
 export function isActive(state: ResolutionState): boolean {
   return ACTIVE_STATES.includes(state);
+}
+
+/** True while this attempt still owns the issue's worktree, so another can't start. It matches the
+ * server's one-live-resolution-per-issue index: active, or committed and waiting for approval. */
+export function blocksNewResolve(state: ResolutionState): boolean {
+  return isActive(state) || state === "awaiting_approval";
 }
 
 const MAX_LINE_CHARS = 240;

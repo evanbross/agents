@@ -75,10 +75,13 @@ CREATE TABLE IF NOT EXISTS resolutions (
     rsl_started_at TEXT NOT NULL,
     rsl_finished_at TEXT
 );
--- One active resolution per issue: a second concurrent Resolve click fails this index
--- instead of racing a check-then-insert.
-CREATE UNIQUE INDEX IF NOT EXISTS resolutions_one_active_per_issue
-    ON resolutions (rsl_iss_id) WHERE rsl_state IN ('queued', 'running', 'checking');
+-- One live resolution per issue: a second concurrent Resolve click fails this index instead of
+-- racing a check-then-insert. awaiting_approval counts as live: its worktree and branch are
+-- still in use, and a second attempt would leave the first one stranded. Dropped first because
+-- the state list changed after the first version shipped, and IF NOT EXISTS keeps an old index.
+DROP INDEX IF EXISTS resolutions_one_active_per_issue;
+CREATE UNIQUE INDEX resolutions_one_active_per_issue
+    ON resolutions (rsl_iss_id) WHERE rsl_state IN ('queued', 'running', 'checking', 'awaiting_approval');
 """
 
 
@@ -98,7 +101,9 @@ class ResolutionState(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
     CHECKING = "checking"
-    READY_FOR_REVIEW = "ready_for_review"  # committed on its branch, checks recorded
+    AWAITING_APPROVAL = "awaiting_approval"  # committed on its branch; nothing has been run yet
+    REJECTED = "rejected"  # you declined it at the approval step
+    READY_FOR_REVIEW = "ready_for_review"  # approved, checks ran and are recorded
     NO_CHANGES = "no_changes"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -106,7 +111,7 @@ class ResolutionState(StrEnum):
 
 
 class ResolutionActiveError(Exception):
-    """The issue already has a queued/running/checking resolution."""
+    """The issue already has a queued/running/checking/awaiting-approval resolution."""
 
 
 @dataclass(frozen=True)
@@ -245,6 +250,15 @@ class ReviewStore:
             f"UPDATE resolutions SET {assignments} WHERE rsl_id = ?",
             (*fields.values(), resolution_id),
         )
+
+    def transition_resolution(self, resolution_id: int, from_state: ResolutionState, to_state: ResolutionState) -> bool:
+        """Move a resolution between states only if it is still in from_state: one atomic UPDATE,
+        so two clicks (approve twice, approve and reject) can't both win."""
+        cursor = self._conn.execute(
+            "UPDATE resolutions SET rsl_state = ? WHERE rsl_id = ? AND rsl_state = ?",
+            (to_state.value, resolution_id, from_state.value),
+        )
+        return cursor.rowcount == 1
 
     def get_resolution(self, resolution_id: int) -> sqlite3.Row | None:
         return self._conn.execute("SELECT * FROM resolutions WHERE rsl_id = ?", (resolution_id,)).fetchone()
