@@ -18,13 +18,12 @@ import logging
 from pathlib import Path
 
 from repo_reviews.api import create_app
+from repo_reviews.caddy_route import publish_gui_route
 from repo_reviews.config import ConfigError, load_repos_file, resolve_scan_base
+from repo_reviews.network import HOST, PORT
 from repo_reviews.paths import AppPaths, resolve_paths
 from repo_reviews.resolver import Resolver
-from repo_reviews.runner import run_review
-
-HOST = "127.0.0.1"  # loopback only: the UI can launch agents, so it must not be network-reachable
-PORT = 5055
+from repo_reviews.runner import run_review, setup_logging
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,7 +55,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "run":
         run_review(paths, args.incremental)
     else:
+        setup_logging(paths.log_dir)
         resolver = build_resolver(paths)
+        publish_gui_route()
         create_app(paths.runs_dir, paths.db_path, paths.ui_dist, resolver).run(host=HOST, port=PORT)
 
 

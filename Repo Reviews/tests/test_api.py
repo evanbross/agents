@@ -162,3 +162,19 @@ def test_unknown_resolution_and_idle_cancel(client: FlaskClient, tmp_path: Path)
     assert resolving.get("/api/resolutions/99/diff").status_code == 404
     assert resolving.post("/api/resolutions/99/cancel").status_code == 409
     assert resolving.get("/api/resolutions/99/transcript").get_json() == {"events": [], "next": 0}
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost", "localhost:5055", "127.0.0.1:5055", "repo-reviews.localhost", "[::1]:5055"]
+)
+def test_the_names_this_server_is_reached_by_are_trusted(client: FlaskClient, host: str) -> None:
+    assert client.get("/api/runs", headers={"Host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:5055", "127.0.0.1.evil.example", "repo-reviews.localhost.evil.example"])
+def test_a_dns_rebinding_host_is_refused_even_when_its_origin_matches(client: FlaskClient, host: str) -> None:
+    """The attack: evil.example is re-pointed at 127.0.0.1, so its page's Origin equals its Host and
+    the same-origin check alone would pass. The Host allowlist is what stops it."""
+    assert client.get("/api/runs", headers={"Host": host}).status_code == 421
+    write = client.post("/api/issues/1/resolve", json={"mode": "agent"}, headers={"Host": host, "Origin": f"http://{host}"})
+    assert write.status_code == 421

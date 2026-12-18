@@ -45,7 +45,7 @@ including every subprocess command run).
 
 ```
 cd ui && npm install && npm run build   # once, and after UI changes
-uv run python cli.py gui                # http://127.0.0.1:5055 (loopback only)
+uv run python cli.py gui                # http://repo-reviews.localhost via the dev Caddy, or http://127.0.0.1:5055 (loopback only)
 ```
 
 The server ingests new `runs/` folders into `reviews.db` (an index; the run files stay the
@@ -65,3 +65,13 @@ dist/repo-reviews.exe --home <folder with repos.toml> run     # or: gui
 The exe bundles Python and the built UI (about 18 MB). It still needs `git`, `claude` and
 `codex` on `PATH`. Data (`runs/`, `state/`, `logs/`, `reviews.db`) goes in `--home`, default
 the exe's own folder. `repos.toml` may set `scan_base` to the folder that holds the repos.
+
+### The friendly name
+
+`gui` registers `repo-reviews.localhost` with the dev Caddy (the `../infra` stack) the same way
+the other apps do, and deregisters on exit. If Caddy isn't running, the GUI still works at
+`127.0.0.1:5055` and the route is added when Caddy comes back. The server itself stays bound to
+loopback because the UI can start agents; Caddy reaches it through `host.docker.internal`.
+
+Requests are accepted only for the hostnames in `repo_reviews/network.py`. Any other `Host` gets a
+421, which is what stops a DNS-rebinding page from driving the API through your browser.

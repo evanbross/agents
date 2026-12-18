@@ -27,6 +27,7 @@ from flask import (
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from repo_reviews.ingest import ingest_new_runs
+from repo_reviews.network import is_trusted_host
 from repo_reviews.origin import is_trusted_api_write_origin
 from repo_reviews.resolver import ResolveError, Resolver
 from repo_reviews.store import IssueStatus, ResolutionMode, ReviewStore, connect
@@ -58,6 +59,13 @@ def create_app(runs_dir: Path, db_path: Path, ui_dir: Path | None = None, resolv
     app.config["RUNS_DIR"] = runs_dir
     app.config["DB_PATH"] = db_path
     app.config["RESOLVER"] = resolver
+
+    @app.before_request
+    def reject_untrusted_host() -> tuple[Response, int] | None:
+        # Every method, reads included: a DNS-rebinding page can read issues and transcripts too.
+        if not is_trusted_host(request.host):
+            return jsonify({"error": "Untrusted host"}), 421
+        return None
 
     @app.before_request
     def reject_cross_origin_writes() -> tuple[Response, int] | None:
