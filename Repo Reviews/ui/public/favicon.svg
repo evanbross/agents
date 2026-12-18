@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>Repo Reviews</title>
+  <rect width="32" height="32" rx="7" fill="#FF9F1C"/>
+  <circle cx="13.5" cy="14" r="7.6" fill="#FFFFFF" stroke="#14122B" stroke-width="3"/>
+  <path d="M10 14.2l2.7 2.7 5-5.4" fill="none" stroke="#14122B" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M19.4 19.9L26 26.5" stroke="#14122B" stroke-width="4.2" stroke-linecap="round"/>
+  <path d="M26 3.2l1.1 2.7 2.7 1.1-2.7 1.1L26 10.8l-1.1-2.7-2.7-1.1 2.7-1.1z" fill="#14122B"/>
+</svg>

@@ -8,6 +8,7 @@
 # =============================================================================
 import json
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 from flask.testing import FlaskClient
@@ -108,6 +109,23 @@ def test_built_ui_is_served_and_assets_cannot_escape(tmp_path: Path) -> None:
     assert "root" in ui_client.get("/").get_data(as_text=True)
     assert ui_client.get("/assets/a.js").status_code == 200
     assert ui_client.get("/assets/../../secret.txt").status_code == 404
+
+
+def test_the_tab_icon_is_linked_exists_is_valid_svg_and_is_served(tmp_path: Path) -> None:
+    """index.html's <link>, the file Vite copies from ui/public, and the server route must agree."""
+    ui_source = Path(__file__).resolve().parents[1] / "ui"
+    assert 'rel="icon"' in (ui_source / "index.html").read_text(encoding="utf-8")
+    assert 'href="/favicon.svg"' in (ui_source / "index.html").read_text(encoding="utf-8")
+    favicon = ui_source / "public" / "favicon.svg"
+    assert ElementTree.parse(favicon).getroot().tag == "{http://www.w3.org/2000/svg}svg"
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<div id=root></div>", encoding="utf-8")
+    (dist / "favicon.svg").write_bytes(favicon.read_bytes())
+    response = create_app(tmp_path / "runs", tmp_path / "reviews.db", dist).test_client().get("/favicon.svg")
+    assert response.status_code == 200 and response.mimetype == "image/svg+xml"
+    assert b"<svg" in response.data  # the icon, not the index.html fallback
 
 
 class _StubResolver(Resolver):

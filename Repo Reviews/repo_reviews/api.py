@@ -84,6 +84,10 @@ def create_app(runs_dir: Path, db_path: Path, ui_dir: Path | None = None, resolv
         def serve_index() -> Response:
             return send_from_directory(ui_dir, "index.html")
 
+        @app.get("/favicon.svg")
+        def serve_favicon() -> Response:
+            return send_from_directory(ui_dir, "favicon.svg")
+
         @app.get("/assets/<path:filename>")
         def serve_asset(filename: str) -> Response:
             return send_from_directory(ui_dir / "assets", filename)
