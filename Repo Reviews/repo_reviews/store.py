@@ -77,10 +77,9 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 -- One live resolution per issue: a second concurrent Resolve click fails this index instead of
 -- racing a check-then-insert. awaiting_approval counts as live: its worktree and branch are
--- still in use, and a second attempt would leave the first one stranded. Dropped first because
--- the state list changed after the first version shipped, and IF NOT EXISTS keeps an old index.
-DROP INDEX IF EXISTS resolutions_one_active_per_issue;
-CREATE UNIQUE INDEX resolutions_one_active_per_issue
+-- still in use, and a second attempt would leave the first one stranded. A database made before
+-- awaiting_approval existed has the narrower index; _migrate() replaces it, once.
+CREATE UNIQUE INDEX IF NOT EXISTS resolutions_one_active_per_issue
     ON resolutions (rsl_iss_id) WHERE rsl_state IN ('queued', 'running', 'checking', 'awaiting_approval');
 """
 
@@ -140,10 +139,21 @@ class CheckRow:
     note: str
 
 
+# ai: claude-sonnet-5-5 | 2026-12-18
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Replace the first version's narrower one-live-resolution index, only when it is that one.
+    Never drop-and-recreate unconditionally: every request opens a connection, two at once would
+    race ("index already exists"), and each would briefly leave the table without the guarantee."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'resolutions_one_active_per_issue'").fetchone()
+    if row is not None and "awaiting_approval" not in row["sql"]:
+        conn.execute("DROP INDEX IF EXISTS resolutions_one_active_per_issue")  # IF EXISTS: a racing connection may have
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _migrate(conn)
     conn.executescript(SCHEMA)
     return conn
 
@@ -284,6 +294,15 @@ class ReviewStore:
             (finished_at,),
         )
         return cursor.rowcount
+
+    def list_settled_resolutions(self) -> list[sqlite3.Row]:
+        """Resolutions that no longer need their worktree (not queued/running/checking, not waiting for
+        approval, not an interactive session), with the repo name needed to find the repository."""
+        return self._conn.execute(
+            "SELECT r.rsl_id, r.rsl_state, r.rsl_branch, r.rsl_worktree, r.rsl_base_sha, i.iss_repo"
+            " FROM resolutions r JOIN issues i ON i.iss_id = r.rsl_iss_id"
+            " WHERE r.rsl_state IN ('ready_for_review', 'failed', 'cancelled', 'no_changes', 'rejected')"
+        ).fetchall()
 
     def list_runs(self) -> list[sqlite3.Row]:
         return self._conn.execute(

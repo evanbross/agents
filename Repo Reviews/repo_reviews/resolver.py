@@ -35,6 +35,12 @@ from repo_reviews.store import (
     ReviewStore,
     connect,
 )
+from repo_reviews.worktrees import (
+    UnsafeWorktreePathError,
+    branch_has_work,
+    delete_branch,
+    remove_worktree,
+)
 
 log = logging.getLogger("repo_review")
 
@@ -42,6 +48,14 @@ AGENT_TIMEOUT_SECONDS = 45 * 60
 AGENT_MAX_TURNS = 40
 AGENT_TOOLS = "Read,Grep,Glob,Edit,Write"
 TITLE_MAX_CHARS = 72
+
+
+# Outcomes after which the worktree is no longer needed. Not here: awaiting_approval (the checks will
+# still run in it) and opened (your interactive console is using it).
+CLEANUP_STATES = frozenset({
+    ResolutionState.READY_FOR_REVIEW, ResolutionState.NO_CHANGES, ResolutionState.FAILED,
+    ResolutionState.CANCELLED, ResolutionState.REJECTED,
+})
 
 
 class ResolveError(Exception):
@@ -100,6 +114,9 @@ class Resolver:
             failed = store.fail_stale_resolutions(_now())
         if failed:
             log.warning("Marked %d resolution(s) failed: the server restarted while they ran.", failed)
+        # Leftovers from before cleanup existed, or from a cleanup that failed. In the background: a
+        # worktree with a .venv takes seconds to delete and the GUI shouldn't wait for that.
+        threading.Thread(target=self._sweep_leftover_worktrees, name="worktree-sweep", daemon=True).start()
 
     @contextmanager
     def _store(self) -> Iterator[ReviewStore]:
@@ -109,6 +126,31 @@ class Resolver:
             conn.commit()
         finally:
             conn.close()
+
+    # ai: claude-sonnet-5-5 | 2026-12-18
+    def _sweep_leftover_worktrees(self) -> None:
+        with self._store() as store:
+            settled = store.list_settled_resolutions()
+        for row in settled:
+            if Path(str(row["rsl_worktree"])).exists():
+                self._cleanup(
+                    str(row["iss_repo"]), ResolutionState(row["rsl_state"]), str(row["rsl_branch"]),
+                    str(row["rsl_worktree"]), str(row["rsl_base_sha"]),
+                )
+
+    # ai: claude-sonnet-5-5 | 2026-12-18
+    def _cleanup(self, repo_name: str, state: ResolutionState, branch: str, worktree: str, base_sha: str) -> None:
+        """Remove a finished resolution's worktree, and its branch unless the branch holds work worth
+        keeping: a commit on ready_for_review/failed/cancelled stays (it is the deliverable or a work
+        product); an empty branch, or one you rejected, goes (a rejected commit's sha stays recorded).
+        A cleanup problem is logged, never raised: it must not turn a good result into a failure."""
+        repo_dir = self._scan_base / repo_name
+        try:
+            remove_worktree(repo_dir, Path(worktree), self._work_dir)
+            if state is ResolutionState.REJECTED or not branch_has_work(repo_dir, branch, base_sha):
+                delete_branch(repo_dir, branch)
+        except (UnsafeWorktreePathError, subprocess.SubprocessError, OSError) as exc:
+            log.warning("Could not clean up resolution worktree %s: %s", worktree, exc)
 
     # ai: claude-sonnet-5-5 | 2026-12-17
     def start(self, issue_id: int, mode: ResolutionMode) -> int:
@@ -283,6 +325,11 @@ class Resolver:
                 ResolutionState.REJECTED,
             ):
                 store.set_issue_status(int(issue["iss_id"]), IssueStatus.OPEN)
+        if state in CLEANUP_STATES and resolution is not None and issue is not None:
+            self._cleanup(
+                str(issue["iss_repo"]), state, str(resolution["rsl_branch"]),
+                str(resolution["rsl_worktree"]), str(resolution["rsl_base_sha"]),
+            )
 
     # ai: claude-sonnet-5-5 | 2026-12-17
     def _run_agent(self, resolution_id: int, worktree: Path, prompt: str) -> None:

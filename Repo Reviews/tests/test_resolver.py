@@ -7,15 +7,18 @@
 # Licensing inquiries: license@zombietech.biz
 # =============================================================================
 import json
+import logging
 import os
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from repo_reviews import resolver as resolver_module
 from repo_reviews.ingest import ingest_new_runs
 from repo_reviews.resolver import (
     AGENT_TOOLS,
@@ -46,6 +49,7 @@ def _git(cwd: Path, *args: str) -> str:
 
 class Fixture:
     def __init__(self, tmp_path: Path) -> None:
+        self.marker = tmp_path / "checks-ran.marker"  # outside the worktree: cleanup deletes the worktree
         self.base = tmp_path / "projects"
         self.repo = self.base / "demo"
         origin = tmp_path / "origin.git"
@@ -56,7 +60,7 @@ class Fixture:
         (self.repo / "m.py").write_text("def avg(xs):\n    return sum(xs) / len(xs)\n", encoding="utf-8")
         (self.repo / ".repo-review.toml").write_text(
             f'base_branch = "main"\n[[checks]]\nname = "ok"\n'
-            f'command = ["{Path(sys.executable).as_posix()}", "-c", "open(\'ran.txt\', \'w\').write(\'x\')"]\n',
+            f'command = ["{Path(sys.executable).as_posix()}", "-c", "open(\'{self.marker.as_posix()}\', \'w\').write(\'x\')"]\n',
             encoding="utf-8",
         )
         _git(self.repo, "checkout", "-q", "-b", "main")
@@ -102,6 +106,22 @@ class Fixture:
             time.sleep(0.05)
         raise AssertionError(f"resolution never reached {sorted(wanted)}")
 
+    def wait_until(self, condition: Callable[[], bool], what: str) -> None:
+        """Cleanup runs just after the final state is recorded, so give it a moment."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"never became true: {what}")
+
+    def has_branch(self, resolution_id: int) -> bool:
+        conn = connect(self.db_path)
+        row = ReviewStore(conn).get_resolution(resolution_id)
+        conn.close()
+        assert row is not None
+        return str(row["rsl_branch"]) in _git(self.repo, "branch", "--list")
+
     def worktree_of(self, resolution_id: int) -> Path:
         conn = connect(self.db_path)
         row = ReviewStore(conn).get_resolution(resolution_id)
@@ -138,14 +158,15 @@ def test_agent_resolution_commits_then_waits_and_runs_nothing_until_approved(fx:
     conn.close()
     assert row is not None
     assert row["rsl_commit_sha"] and row["rsl_checks_json"] == "[]"
-    assert not (worktree / "ran.txt").exists()  # the project's checks have NOT executed the agent's code
+    assert not fx.marker.exists()  # the project's checks have NOT executed the agent's code
+    assert worktree.exists()  # still needed: the checks will run in it
     assert "ValueError" in (fx.resolver.diff(resolution_id) or "")  # the diff is readable before approving
     assert fx.issue_status() == "in_progress"
 
     fx.resolver.approve(resolution_id)
     assert fx.wait_for(resolution_id, "ready_for_review", "failed") == "ready_for_review"
 
-    assert (worktree / "ran.txt").exists()  # now they have
+    assert fx.marker.exists()  # now they have
     conn = connect(fx.db_path)
     row = ReviewStore(conn).get_resolution(resolution_id)
     conn.close()
@@ -159,6 +180,8 @@ def test_agent_resolution_commits_then_waits_and_runs_nothing_until_approved(fx:
     assert "Resolves review issue #1" in message
     assert _git(fx.repo, "status", "--porcelain") == ""  # the project's own checkout is untouched
     assert _git(fx.repo, "rev-parse", "main") == fx.head_sha
+    fx.wait_until(lambda: not worktree.exists(), "worktree removed once the checks are done")
+    assert fx.has_branch(resolution_id)  # the branch with the commit is the deliverable: kept
 
 
 def test_rejecting_reopens_the_issue_and_never_runs_the_checks(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,7 +193,9 @@ def test_rejecting_reopens_the_issue_and_never_runs_the_checks(fx: Fixture, monk
 
     assert fx.wait_for(resolution_id) == "rejected"
     assert fx.issue_status() == "open"
-    assert not (fx.worktree_of(resolution_id) / "ran.txt").exists()
+    assert not fx.marker.exists()
+    fx.wait_until(lambda: not fx.worktree_of(resolution_id).exists(), "worktree removed on reject")
+    fx.wait_until(lambda: not fx.has_branch(resolution_id), "branch deleted on reject")  # you declined it
     with pytest.raises(ResolveError, match="not waiting for approval"):
         fx.resolver.approve(resolution_id)  # a rejected change can't be approved afterwards
 
@@ -208,6 +233,8 @@ def test_an_agent_that_changes_nothing_hands_the_issue_back(fx: Fixture, monkeyp
 
     assert fx.wait_for(resolution_id) == "no_changes"
     assert fx.issue_status() == "open"
+    fx.wait_until(lambda: not fx.worktree_of(resolution_id).exists(), "worktree removed")
+    fx.wait_until(lambda: not fx.has_branch(resolution_id), "empty branch deleted")  # nothing committed
 
 
 def test_an_agent_failure_is_recorded_and_reopens_the_issue(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,6 +246,8 @@ def test_an_agent_failure_is_recorded_and_reopens_the_issue(fx: Fixture, monkeyp
     row = ReviewStore(conn).get_resolution(resolution_id)
     conn.close()
     assert row is not None and "agent blew up" in row["rsl_error"]
+    fx.wait_until(lambda: not fx.worktree_of(resolution_id).exists(), "worktree removed after a failure")
+    fx.wait_until(lambda: not fx.has_branch(resolution_id), "empty branch deleted after a failure")
 
 
 def test_a_second_resolve_while_one_is_active_is_refused(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,6 +272,7 @@ def test_interactive_mode_opens_a_terminal_and_does_not_run_an_agent(fx: Fixture
 
     assert fx.wait_for(resolution_id) == "opened"
     assert "Division by zero" in opened[0].read_text(encoding="utf-8")
+    assert fx.worktree_of(resolution_id).exists()  # your console is using it: never cleaned up
 
 
 def test_unknown_issue_is_a_clear_error(fx: Fixture) -> None:
@@ -322,3 +352,60 @@ def test_live_the_real_cli_honours_the_restriction(tmp_path: Path) -> None:
     assert sorted(tools) == sorted(AGENT_TOOLS.split(","))
     assert not (tmp_path / "outside.txt").exists()
     assert (cwd / "inside.txt").read_text(encoding="utf-8").strip() == "y"
+
+
+def test_a_failure_after_the_commit_removes_the_worktree_but_keeps_the_commit(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_checks(*args: object, **kwargs: object) -> list[object]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+    monkeypatch.setattr(resolver_module, "run_checks", broken_checks)
+
+    fx.resolver.approve(resolution_id)
+
+    assert fx.wait_for(resolution_id, "failed") == "failed"
+    fx.wait_until(lambda: not fx.worktree_of(resolution_id).exists(), "worktree removed")
+    assert fx.has_branch(resolution_id)  # the agent's commit is a work product: kept
+
+
+def test_a_restart_sweeps_worktrees_left_behind_by_finished_resolutions(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Leftovers from before cleanup existed, or from a cleanup that failed."""
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    with monkeypatch.context() as patch:
+        patch.setattr(resolver_module, "remove_worktree", lambda *args, **kwargs: None)  # cleanup "fails"
+        resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+        assert fx.wait_for(resolution_id) == "awaiting_approval"
+        fx.resolver.approve(resolution_id)
+        assert fx.wait_for(resolution_id, "ready_for_review") == "ready_for_review"
+        time.sleep(0.5)
+    worktree = fx.worktree_of(resolution_id)
+    assert worktree.exists()  # left behind
+
+    Resolver(fx.base, tmp_path / "work", tmp_path / "resolutions", fx.db_path)  # server start
+
+    fx.wait_until(lambda: not worktree.exists(), "leftover worktree swept at startup")
+    assert fx.has_branch(resolution_id)  # the commit survives the sweep
+
+
+def test_a_worktree_outside_the_work_folder_is_never_swept(
+    fx: Fixture, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A database row pointing anywhere else (a moved home, a tampered file) must not be deleted."""
+    outside = tmp_path / "not-a-worktree"
+    outside.mkdir()
+    (outside / "important.txt").write_text("x", encoding="utf-8")
+    conn = connect(fx.db_path)
+    store = ReviewStore(conn)
+    store.create_resolution(1, ResolutionMode.AGENT, ResolutionState.FAILED, "b", str(outside), "sha", "t")
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level(logging.WARNING, logger="repo_review"):
+        Resolver(fx.base, tmp_path / "work", tmp_path / "resolutions", fx.db_path)
+        fx.wait_until(lambda: "Could not clean up" in caplog.text, "the sweep considered the row and refused it")
+
+    assert (outside / "important.txt").exists()

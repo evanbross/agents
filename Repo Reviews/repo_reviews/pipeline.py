@@ -29,6 +29,7 @@ from repo_reviews.checks import (
 from repo_reviews.config import ConfigError, ProjectConfig, load_project_config
 from repo_reviews.models import CheckResult, Finding, TriageReport
 from repo_reviews.shell import run
+from repo_reviews.worktrees import remove_worktree
 
 log = logging.getLogger("repo_review")
 
@@ -70,7 +71,7 @@ def review_repo(repo_dir: Path, run_dir: Path, state_dir: Path, incremental: boo
             )
         finally:
             remove_links(links)  # before the temp dir is deleted, so cleanup can't follow a link
-            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo_dir, check=False)
+            remove_worktree(repo_dir, worktree, Path(tmp_dir))  # not 'git worktree remove': see worktrees.py
 
     _write_watermark(state_path, head_sha)
     return summary_path

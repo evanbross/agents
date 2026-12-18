@@ -8,6 +8,7 @@
 # =============================================================================
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -119,3 +120,31 @@ def test_a_database_made_by_the_first_version_gets_the_wider_active_index(tmp_pa
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'resolutions_one_active_per_issue'").fetchone()[0]
     conn.close()
     assert "awaiting_approval" in sql
+
+
+def test_opening_many_connections_at_once_never_races_the_index_migration(tmp_path: Path) -> None:
+    """Every request opens a connection. The first version of the migration dropped and recreated
+    the index each time, so two at once failed with 'index already exists'."""
+    db_path = tmp_path / "old.db"
+    old = sqlite3.connect(db_path)
+    old.executescript(
+        "CREATE TABLE resolutions (rsl_id INTEGER PRIMARY KEY, rsl_iss_id INTEGER, rsl_state TEXT);"
+        "CREATE UNIQUE INDEX resolutions_one_active_per_issue ON resolutions (rsl_iss_id)"
+        " WHERE rsl_state IN ('queued', 'running', 'checking');"
+    )
+    old.close()
+    errors: list[BaseException] = []
+
+    def open_and_close() -> None:
+        try:
+            connect(db_path).close()
+        except sqlite3.Error as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=open_and_close) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
