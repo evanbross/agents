@@ -25,7 +25,13 @@ from repo_reviews.resolver import (
     build_prompt,
 )
 from repo_reviews.shell import resolve_executable
-from repo_reviews.store import ResolutionMode, ResolutionState, ReviewStore, connect
+from repo_reviews.store import (
+    IssueStatus,
+    ResolutionMode,
+    ResolutionState,
+    ReviewStore,
+    connect,
+)
 
 RUN_ID = "20261217_010000"
 SETTLED = {"awaiting_approval", "ready_for_review", "rejected", "no_changes", "failed", "cancelled", "opened"}
@@ -244,9 +250,10 @@ def test_unknown_issue_is_a_clear_error(fx: Fixture) -> None:
         fx.resolver.start(999, ResolutionMode.AGENT)
 
 
-def test_a_restart_fails_resolutions_it_orphaned(fx: Fixture, tmp_path: Path) -> None:
+def test_a_restart_fails_resolutions_it_orphaned_and_hands_their_issues_back(fx: Fixture, tmp_path: Path) -> None:
     conn = connect(fx.db_path)
     store = ReviewStore(conn)
+    store.set_issue_status(1, IssueStatus.IN_PROGRESS)  # what starting a resolution does
     rid = store.create_resolution(1, ResolutionMode.AGENT, ResolutionState.RUNNING, "b", "w", "sha", "t")
     conn.commit()
     conn.close()
@@ -257,6 +264,17 @@ def test_a_restart_fails_resolutions_it_orphaned(fx: Fixture, tmp_path: Path) ->
     row = ReviewStore(conn).get_resolution(rid)
     conn.close()
     assert row is not None and row["rsl_state"] == "failed" and "restarted" in row["rsl_error"]
+    assert fx.issue_status() == "open"  # not stranded In progress
+
+
+def test_a_restart_leaves_an_issue_with_a_pending_approval_alone(fx: Fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(Resolver, "_stream_agent", _fake_agent(edit=True))
+    resolution_id = fx.resolver.start(1, ResolutionMode.AGENT)
+    assert fx.wait_for(resolution_id) == "awaiting_approval"
+
+    Resolver(fx.base, tmp_path / "work", tmp_path / "resolutions", fx.db_path)
+
+    assert fx.issue_status() == "in_progress"  # its committed change is still waiting for you
 
 
 def test_cancel_returns_false_when_nothing_is_running(fx: Fixture) -> None:

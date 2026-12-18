@@ -269,10 +269,18 @@ class ReviewStore:
         ).fetchall()
 
     def fail_stale_resolutions(self, finished_at: str) -> int:
-        """At server start nothing can still be running: fail whatever a restart orphaned."""
+        """At server start nothing can still be running: fail whatever a restart orphaned, and hand
+        each one's issue back (the same as any other failed attempt), so it isn't left In progress
+        with nothing behind it."""
+        live = "('queued', 'running', 'checking')"
+        # First, while the orphaned resolutions can still be identified by their state.
+        self._conn.execute(
+            "UPDATE issues SET iss_status = 'open' WHERE iss_status = 'in_progress' AND iss_id IN"
+            f" (SELECT rsl_iss_id FROM resolutions WHERE rsl_state IN {live})"
+        )
         cursor = self._conn.execute(
             "UPDATE resolutions SET rsl_state = 'failed', rsl_error = 'The server restarted while this was running',"
-            " rsl_finished_at = ? WHERE rsl_state IN ('queued', 'running', 'checking')",
+            f" rsl_finished_at = ? WHERE rsl_state IN {live}",
             (finished_at,),
         )
         return cursor.rowcount
